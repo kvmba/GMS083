@@ -146,6 +146,27 @@ public class Storage {
         }
     }
 
+    // Returns the resulting slot count, or zero if the purchase was rejected.
+    public short buyCashShopExpansion(CashShop cashShop, int cashType) {
+        final int slotsPerPurchase = 4;
+        final int basePriceSlotLimit = 48;
+        lock.lock();
+        try {
+            int newSlots = slots + slotsPerPurchase;
+            int extraSlots = Math.max(0, newSlots - basePriceSlotLimit);
+            int extraSteps = (extraSlots + slotsPerPurchase - 1) / slotsPerPurchase;
+            int price = 4_000 + extraSteps * 1_000;
+            if (cashShop.getCash(cashType) < price || !canGainSlots(slotsPerPurchase)) {
+                return 0;
+            }
+            cashShop.gainCash(cashType, -price);
+            slots = (byte) newSlots;
+            return slots;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void saveToDB(Connection con) {
         try {
             try (PreparedStatement ps = con.prepareStatement("UPDATE storages SET slots = ?, meso = ? WHERE storageid = ?")) {

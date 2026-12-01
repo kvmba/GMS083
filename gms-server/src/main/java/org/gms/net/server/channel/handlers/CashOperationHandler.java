@@ -236,26 +236,16 @@ public final class CashOperationHandler extends AbstractPacketHandler {
                     int cash = p.readInt();
                     byte mode = p.readByte();
                     if (mode == 0) {
-                        if (cs.getCash(cash) < 4000) {
+                        short newSlots = chr.getStorage().buyCashShopExpansion(cs, cash);
+                        if (newSlots == 0) {
                             c.enableCSActions();
                             return;
                         }
-                        int qty = 4;
-                        if (!chr.getStorage().canGainSlots(qty)) {
-                            c.enableCSActions();
-                            return;
-                        }
-                        if (chr.getStorage().gainSlots(qty)) {
-                            cs.gainCash(cash, -4000);
-                            log.debug("Chr {} bought {} slots to their account storage.", c.getPlayer().getName(), qty);
-                            chr.setUsedStorage();
+                        log.debug("Chr {} expanded their account storage to {} slots.", chr.getName(), newSlots);
+                        chr.setUsedStorage();
 
-                            c.sendPacket(PacketCreator.showBoughtStorageSlots(chr.getStorage().getSlots()));
-                            c.sendPacket(PacketCreator.showCash(chr));
-                        } else {
-                            log.warn("Could not add {} slots to {}'s account.", qty, Character.makeMapleReadable(chr.getName()));
-                            c.enableCSActions();
-                        }
+                        c.sendPacket(PacketCreator.showBoughtStorageSlots(newSlots));
+                        c.sendPacket(PacketCreator.showCash(chr));
                     } else {
                         ModifiedCashItemDO cItem = CashItemFactory.getItem(p.readInt());
 

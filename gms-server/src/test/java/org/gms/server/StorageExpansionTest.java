@@ -186,39 +186,60 @@ class StorageExpansionTest {
         assertEquals(124, Storage.getSlotLimit());
     }
 
-    @Test
-    void theFinalFourSlotsCanBeBoughtAndConfirmed() throws ReflectiveOperationException {
+    @ParameterizedTest
+    @CsvSource({"44,48,4000", "45,49,5000", "48,52,5000", "52,56,6000", "120,124,23000"})
+    void aButtonPurchaseChargesTheTierForTheResultingSlotCount(int owned, int target, int price)
+            throws ReflectiveOperationException {
         GameConfig.add(config("124"));
-        Storage storage = storage(120);
+        Storage storage = storage(owned);
         Client client = client(storage);
+        CashShop shop = client.getPlayer().getCashShop();
+        when(shop.getCash(1)).thenReturn(price);
         new CashOperationHandler(mock(NoteService.class)).handlePacket(purchase(), client);
-        assertEquals(124, storage.getSlots());
-        verify(client.getPlayer().getCashShop()).gainCash(1, -4000);
+        assertEquals(target, storage.getSlots());
+        verify(shop).gainCash(1, -price);
         verify(client.getPlayer()).setUsedStorage();
         ArgumentCaptor<Packet> sent = ArgumentCaptor.forClass(Packet.class);
         verify(client, times(2)).sendPacket(sent.capture());
         ByteBuffer confirmation = packet(sent.getAllValues().getFirst());
         assertEquals(SendOpcode.CASHSHOP_OPERATION.getValue(), Short.toUnsignedInt(confirmation.getShort()));
         assertEquals(0x62, Byte.toUnsignedInt(confirmation.get()));
-        assertEquals(124, Short.toUnsignedInt(confirmation.getShort()));
+        assertEquals(target, Short.toUnsignedInt(confirmation.getShort()));
     }
 
     @Test
     void aRejectedPurchaseDoesNotChargeCash() throws ReflectiveOperationException {
         GameConfig.add(config("124"));
         Client client = client(storage(124));
+        when(client.getPlayer().getCashShop().getCash(1)).thenReturn(100_000);
         new CashOperationHandler(mock(NoteService.class)).handlePacket(purchase(), client);
         verify(client.getPlayer().getCashShop(), never()).gainCash(anyInt(), anyInt());
         verify(client).enableCSActions();
     }
 
     @Test
-    void aLimitChangeBetweenCheckingAndGrantingDoesNotChargeCash() {
-        Storage storage = mock(Storage.class);
-        when(storage.canGainSlots(4)).thenReturn(true);
-        when(storage.gainSlots(4)).thenReturn(false);
+    void aBalanceBelowTheNextTierDoesNotGrantSlots() throws ReflectiveOperationException {
+        GameConfig.add(config("124"));
+        Storage storage = storage(48);
         Client client = client(storage);
+        when(client.getPlayer().getCashShop().getCash(1)).thenReturn(4_999);
         new CashOperationHandler(mock(NoteService.class)).handlePacket(purchase(), client);
+        assertEquals(48, storage.getSlots());
+        verify(client.getPlayer().getCashShop(), never()).gainCash(anyInt(), anyInt());
+        verify(client).enableCSActions();
+    }
+
+    @Test
+    void aLimitChangeBeforeGrantingDoesNotChargeCash() throws ReflectiveOperationException {
+        GameConfig.add(config("124"));
+        Storage storage = storage(48);
+        Client client = client(storage);
+        when(client.getPlayer().getCashShop().getCash(1)).thenAnswer(invocation -> {
+            GameConfig.add(config("48"));
+            return 5_000;
+        });
+        new CashOperationHandler(mock(NoteService.class)).handlePacket(purchase(), client);
+        assertEquals(48, storage.getSlots());
         verify(client.getPlayer().getCashShop(), never()).gainCash(anyInt(), anyInt());
         verify(client).enableCSActions();
     }
