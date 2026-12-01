@@ -28,11 +28,13 @@ import org.gms.client.inventory.InventoryType;
 import org.gms.client.inventory.Item;
 import org.gms.constants.inventory.ItemConstants;
 import org.gms.scripting.AbstractPlayerInteraction;
+import org.gms.scripting.event.EventInstanceManager;
 import org.gms.server.ItemInformationProvider;
 import org.gms.server.TimerManager;
 import org.gms.server.life.LifeFactory;
 import org.gms.server.life.Monster;
 import org.gms.server.maps.MapMonitor;
+import org.gms.server.maps.MapleMap;
 import org.gms.server.maps.Reactor;
 import org.gms.server.maps.ReactorDropEntry;
 import org.gms.server.partyquest.CarnivalFactory;
@@ -59,6 +61,17 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
         super(c);
         this.reactor = reactor;
         this.iv = iv;
+    }
+
+    // Item triggers run after a delay, during which the activator can change maps.
+    @Override
+    public MapleMap getMap() {
+        return reactor.getMap();
+    }
+
+    @Override
+    public EventInstanceManager getEventInstance() {
+        return getMap().getEventInstance();
     }
 
     public void hitReactor() {

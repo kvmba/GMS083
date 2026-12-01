@@ -99,24 +99,11 @@ function action(mode, type, selection) {
                 }
                 break;
             case 920010300: //storage
-                if (eim.getIntProperty("statusStg2") != 1) {
-                    if (cm.getMap().countMonsters() == 0 && cm.getMap().countItems() == 0) {
-                        if (cm.canHold(4001045)) {
-                            cm.sendOk("哦，我找到了第二块雕像碎片。拿去吧。");
-                            cm.gainItem(4001045, 1);
-                            eim.giveEventPlayersExp(3500);
-                            clearStage(2, eim);
-                            eim.setProperty("statusStg2", "1");
-                        } else {
-                            cm.sendOk("我已经找到了第二块雕像碎片。在你的背包中腾出一个空位来拿它。");
-                        }
-                    } else {
-                        cm.sendOk("在这个房间里找到隐藏的第二块雕像碎片。");
-                    }
-                } else {
+                if (eim.getIntProperty("statusStg2") == 1) {
                     cm.sendOk("干得好。去找其他雕像碎片。");
+                } else {
+                    cm.sendOk("继续击败仓库里出现的怪物，直到机关掉出第二块雕像碎片。");
                 }
-
                 break;
             case 920010400: //lobby
                 if (eim.getIntProperty("statusStg3") == -1) {

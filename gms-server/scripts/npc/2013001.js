@@ -99,24 +99,11 @@ function action(mode, type, selection) {
                 }
                 break;
             case 920010300: //storage
-                if (eim.getIntProperty("statusStg2") != 1) {
-                    if (cm.getMap().countMonsters() == 0 && cm.getMap().countItems() == 0) {
-                        if (cm.canHold(4001045)) {
-                            cm.sendOk("Oh, I've found the 2nd Piece of Statue. Here, take it.");
-                            cm.gainItem(4001045, 1);
-                            eim.giveEventPlayersExp(3500);
-                            clearStage(2, eim);
-                            eim.setProperty("statusStg2", "1");
-                        } else {
-                            cm.sendOk("I've found the 2nd Piece of Statue. Get a slot available on your inventory to take it.");
-                        }
-                    } else {
-                        cm.sendOk("Find the 2nd Piece of Statue that is hidden in this room.");
-                    }
-                } else {
+                if (eim.getIntProperty("statusStg2") == 1) {
                     cm.sendOk("Well done. Go find the other statue pieces.");
+                } else {
+                    cm.sendOk("Keep defeating the monsters in the storage room until the mechanism drops the second statue piece.");
                 }
-
                 break;
             case 920010400: //lobby
                 if (eim.getIntProperty("statusStg3") == -1) {
