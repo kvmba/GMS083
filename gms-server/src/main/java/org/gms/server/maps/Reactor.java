@@ -394,7 +394,7 @@ public class Reactor extends AbstractMapObject {
                     attackHit = wHit;  // 设置击中标志
 
                     Character player = c.getPlayer();
-                    if (GameConfig.getServerBoolean("use_debug") && player.isGM()) {
+                    if (player != null && GameConfig.getServerBoolean("use_debug") && player.isGM()) {
                         player.dropMessage(5, I18nUtil.getMessage("Reactor.hitReactor.message1", this.getId(), charPos, stance, skillid, state, stats.getStateSize(state)));  // GM调试信息
                     }
                     ReactorScriptManager.getInstance().onHit(c, this);  // 调用击中脚本

@@ -163,12 +163,16 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
     }
 
     public void dropItems(boolean delayed, int posX, int posY, boolean meso, int mesoChance, final int minMeso, final int maxMeso, int minItems) {
-        Character chr = c.getPlayer();
-        if (chr == null) {
+        MapleMap map = getMap();
+        EventInstanceManager instance = map.getEventInstance();
+        Character activator = getPlayer();
+        Character owner = instance != null && (activator == null || activator.getEventInstance() != instance)
+                ? instance.getLeader() : activator;
+        if (owner == null) {
             return;
         }
 
-        List<ReactorDropEntry> items = assembleReactorDropEntries(chr, generateDropList(getDropChances(), chr.getDropRate(), meso, mesoChance, minItems));
+        List<ReactorDropEntry> items = assembleReactorDropEntries(owner, generateDropList(getDropChances(), owner.getDropRate(), meso, mesoChance, minItems));
         if (items.size() % 2 == 0) {
             posX -= 12;
         }
@@ -185,8 +189,8 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
                 if (d.itemId == 0) {
                     int range = maxMeso - minMeso;
                     double displayDrop = Math.random() * range + minMeso;
-                    int mesoDrop = NumberTool.doubleToInt(displayDrop * c.getWorldServer().getMesoRate());
-                    reactor.getMap().spawnMesoDrop(mesoDrop, reactor.getMap().calcDropPos(dropPos, reactor.getPosition()), reactor, c.getPlayer(), false, (byte) 2);
+                    int mesoDrop = NumberTool.doubleToInt(displayDrop * map.getWorldServer().getMesoRate());
+                    map.spawnMesoDrop(mesoDrop, map.calcDropPos(dropPos, reactor.getPosition()), reactor, owner, false, (byte) 2);
                 } else {
                     Item drop;
 
@@ -196,13 +200,12 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
                         drop = ii.randomizeStats((Equip) ii.getEquipById(d.itemId));
                     }
 
-                    reactor.getMap().dropFromReactor(getPlayer(), reactor, drop, dropPos, (short) d.questid);
+                    map.dropFromReactor(owner, reactor, drop, dropPos, (short) d.questid);
                 }
             }
         } else {
-            final Reactor r = reactor;
             final List<ReactorDropEntry> dropItems = items;
-            final float worldMesoRate = c.getWorldServer().getMesoRate();
+            final float worldMesoRate = map.getWorldServer().getMesoRate();
 
             dropPos.x -= (12 * items.size());
             sprayTask = TimerManager.getInstance().register(() -> {
@@ -221,7 +224,7 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
                     int range = maxMeso - minMeso;
                     double displayDrop = Math.random() * range + minMeso;
                     int mesoDrop = NumberTool.doubleToInt(displayDrop * worldMesoRate);
-                    r.getMap().spawnMesoDrop(mesoDrop, r.getMap().calcDropPos(dropPos, r.getPosition()), r, chr, false, (byte) 2);
+                    map.spawnMesoDrop(mesoDrop, map.calcDropPos(dropPos, reactor.getPosition()), reactor, owner, false, (byte) 2);
                 } else {
                     Item drop;
 
@@ -232,7 +235,7 @@ public class ReactorActionManager extends AbstractPlayerInteraction {
                         drop = ii.randomizeStats((Equip) ii.getEquipById(d.itemId));
                     }
 
-                    r.getMap().dropFromReactor(getPlayer(), r, drop, dropPos, (short) d.questid);
+                    map.dropFromReactor(owner, reactor, drop, dropPos, (short) d.questid);
                 }
 
                 dropPos.x += 25;
