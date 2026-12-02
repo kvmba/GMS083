@@ -7907,11 +7907,12 @@ public class Character extends AbstractCharacterObject {
 
     private synchronized CompletableFuture<SaveResult> requestCharacterSave(boolean realtime, boolean terminal) {
         Client owner = client;
-        if (owner == null || owner.getCharacterSaveSession() == null) {
+        CharacterSaveService.Session session = owner == null ? null : owner.getCharacterSaveSession();
+        if (session == null || (session.isHeadless()
+                && (session.accountId() != accountId || session.characterId() != id))) {
             return CompletableFuture.completedFuture(terminal && ++finalSnapshotFailures >= 3 ? SaveResult.DISCARDED : SaveResult.FAILED);
         }
         CharacterSaveService service = CharacterSaveService.getInstance();
-        CharacterSaveService.Session session = owner.getCharacterSaveSession();
         if (service.isClosing(session)) {
             return terminal ? service.retryFinal(session) : CompletableFuture.completedFuture(SaveResult.DISCARDED);
         }
@@ -7966,7 +7967,8 @@ public class Character extends AbstractCharacterObject {
                         try (PreparedStatement ps = con.prepareStatement("SELECT loggedin FROM accounts WHERE id=? FOR UPDATE")) {
                             ps.setInt(1, snapshot.accountId);
                             try (ResultSet rows = ps.executeQuery()) {
-                                if (!rows.next() || rows.getInt(1) == Client.LOGIN_NOTLOGGEDIN) {
+                                // 无头角色只持有存档会话，账号在数据库中仍为未登录状态。
+                                if (!rows.next() || (rows.getInt(1) == Client.LOGIN_NOTLOGGEDIN) != session.isHeadless()) {
                                     throw new SQLException(I18nUtil.getExceptionMessage("CHARACTER_SAVE_UNAVAILABLE"));
                                 }
                             }

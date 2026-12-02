@@ -647,7 +647,8 @@ public class Client extends ChannelInboundHandlerAdapter {
     public long getLoginTime() { return loginTime; }
     public CharacterSaveService.Session getCharacterSaveSession() { return characterSaveSession; }
     public void acquireCharacterSaveSession(int accountId, int characterId) {
-        characterSaveSession = CharacterSaveService.getInstance().openSession(accountId, characterId, loginTime, sessionId);
+        characterSaveSession = CharacterSaveService.getInstance().openSession(
+                accountId, characterId, loginTime, sessionId, this instanceof BotClient);
     }
 
     public boolean isInMemoryTransition() { return inMemoryTransition && inTransition && serverTransition && !disconnecting; }

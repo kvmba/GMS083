@@ -124,6 +124,10 @@ public class CharacterSaveService extends BaseService {
 
     /** 必须在角色读档/Client 换绑之前调用。新连接不能抢占尚未最终提交的旧连接。 */
     public Session openSession(int accountId, int characterId, long loginTime, long sessionId) {
+        return openSession(accountId, characterId, loginTime, sessionId, false);
+    }
+
+    public Session openSession(int accountId, int characterId, long loginTime, long sessionId, boolean headless) {
         synchronized (monitor) {
             Lane lane = accounts.computeIfAbsent(accountId, ignored -> new Lane());
             Session old = lane.owner;
@@ -134,7 +138,7 @@ public class CharacterSaveService extends BaseService {
                     || loginTime <= old.loginTime)) {
                 throw new BizException(BizExceptionEnum.CHARACTER_SAVE_UNAVAILABLE);
             }
-            Session session = new Session(accountId, characterId, loginTime, sessionId);
+            Session session = new Session(accountId, characterId, loginTime, sessionId, headless);
             lane.owner = session;
             return session;
         }
@@ -318,7 +322,7 @@ public class CharacterSaveService extends BaseService {
                     || !previous.closing || loginTime <= previous.loginTime) {
                 throw new BizException(BizExceptionEnum.CHARACTER_SAVE_UNAVAILABLE);
             }
-            Session session = new Session(accountId, characterId, loginTime, sessionId);
+            Session session = new Session(accountId, characterId, loginTime, sessionId, false);
             lane.owner = session;
             return session;
         }
@@ -411,12 +415,19 @@ public class CharacterSaveService extends BaseService {
             waiters = new ArrayList<>(request.waiters);
             request.waiters.clear();
             if (result != SaveResult.SAVED && request.attempts >= MAX_SAVE_ATTEMPTS) result = SaveResult.DISCARDED;
-            retain = result == SaveResult.FAILED && (request.terminal
+            boolean keepHeadlessSession = request.terminal && request.session.headless && result != SaveResult.SAVED;
+            retain = !keepHeadlessSession && result == SaveResult.FAILED && (request.terminal
                     || lane.pending.stream().noneMatch(pending -> pending.session == request.session));
             if (result == SaveResult.SAVED) request.session.committedVersion = request.version;
             if (request.terminal && !retain) {
-                request.session.closed = true;
-                request.session.finalResult = result;
+                if (keepHeadlessSession) {
+                    // Bot 仍留在内存中，下一次下线再提交它当时的角色快照。
+                    request.session.closing = false;
+                    request.session.closingAt = 0;
+                } else {
+                    request.session.closed = true;
+                    request.session.finalResult = result;
+                }
                 request.session.finalRequest = null;
             }
             lane.running = false;
@@ -542,6 +553,7 @@ public class CharacterSaveService extends BaseService {
         private final int characterId;
         private final long loginTime;
         private final long sessionId;
+        private final boolean headless;
         private long nextVersion;
         private long committedVersion;
         private boolean closing;
@@ -550,16 +562,19 @@ public class CharacterSaveService extends BaseService {
         private SaveResult finalResult = SaveResult.DISCARDED;
         private Request finalRequest;
 
-        private Session(int accountId, int characterId, long loginTime, long sessionId) {
+        private Session(int accountId, int characterId, long loginTime, long sessionId, boolean headless) {
             this.accountId = accountId;
             this.characterId = characterId;
             this.loginTime = loginTime;
             this.sessionId = sessionId;
+            this.headless = headless;
         }
 
         public int accountId() { return accountId; }
+        public int characterId() { return characterId; }
         public long loginTime() { return loginTime; }
         public long sessionId() { return sessionId; }
+        public boolean isHeadless() { return headless; }
     }
 
     private enum ReadyQueue { NONE, REALTIME, AUTOSAVE }
