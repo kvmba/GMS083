@@ -95,7 +95,7 @@ public class Monster extends AbstractLoadedLife {
     private MonsterStats stats;
     private final AtomicInteger hp = new AtomicInteger(1);
     private final AtomicLong maxHpPlusHeal = new AtomicLong(1);
-    private int mp;
+    private volatile int mp;
     private volatile long hitReactionUntil;
     private WeakReference<Character> controller = new WeakReference<>(null);
     private boolean controllerHasAggro, controllerKnowsAboutAggro, controllerHasPuppet;
@@ -268,10 +268,25 @@ public class Monster extends AbstractLoadedLife {
     }
 
     public void setMp(int mp) {
-        if (mp < 0) {
-            mp = 0;
+        monsterLock.lock();
+        try {
+            this.mp = Math.max(0, mp);
+        } finally {
+            monsterLock.unlock();
         }
-        this.mp = mp;
+    }
+
+    /** Returns the MP actually spent while sharing the skill's MP lock. */
+    public int consumeMp(int amount) {
+        if (amount <= 0) return 0;
+        monsterLock.lock();
+        try {
+            int spent = Math.min(mp, amount);
+            mp -= spent;
+            return spent;
+        } finally {
+            monsterLock.unlock();
+        }
     }
 
     public int getMaxMp() {
@@ -568,12 +583,7 @@ public class Monster extends AbstractLoadedLife {
             return;
         }
 
-        int mp2Heal = getMp() + mp;
-        int maxMp = getMaxMp();
-        if (mp2Heal >= maxMp) {
-            mp2Heal = maxMp;
-        }
-        setMp(mp2Heal);
+        restoreMp(mp);
 
         if (hp > 0) {
             getMap().broadcastMessage(PacketCreator.healMonster(getObjectId(), hp, getHp(), getMaxHp()));
@@ -581,6 +591,21 @@ public class Monster extends AbstractLoadedLife {
 
         maxHpPlusHeal.addAndGet(hpHealed);
         dispatchMonsterHealed(hpHealed);
+    }
+
+    public void recoverMp() {
+        if (mp != getMaxMp() && isAlive()) {
+            restoreMp(getLevel());
+        }
+    }
+
+    private void restoreMp(int amount) {
+        monsterLock.lock();
+        try {
+            mp = (int) Math.max(0L, Math.min(getMaxMp(), (long) mp + amount));
+        } finally {
+            monsterLock.unlock();
+        }
     }
 
     public boolean isAttackedBy(Character chr) {

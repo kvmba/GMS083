@@ -21,6 +21,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -178,6 +179,78 @@ class MapleMapNetworkPlayersTest {
             scheduled.removeFirst().run();
             assertEquals(List.of(1, 2, 3), applied);
             assertTrue(scheduled.isEmpty());
+        }
+    }
+
+    @Test
+    void delayedLootSchedulesOnlyTheNextDeadlineAndCancelsOnDispose() {
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        map.setOnFirstUserEnter("");
+        map.setOnUserEnter("");
+        Character bot = character(20_001, mock(BotClient.class));
+        TimerManager timer = mock(TimerManager.class);
+        record Wake(Runnable action, long delay, ScheduledFuture<?> future) {}
+        var wakes = new ArrayDeque<Wake>();
+        var dropped = new ArrayList<Integer>();
+        var now = new AtomicLong(10_000L);
+        when(timer.schedule(any(Runnable.class), anyLong())).thenAnswer(call -> {
+            ScheduledFuture<?> future = mock(ScheduledFuture.class);
+            wakes.addLast(new Wake(call.getArgument(0), call.getArgument(1), future));
+            return future;
+        });
+
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class);
+             var packets = mockStatic(PacketCreator.class)) {
+            Server server = mock(Server.class);
+            when(server.getWorld(0)).thenReturn(mock(World.class));
+            when(server.getCurrentTime()).thenAnswer(call -> now.get());
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+            configs.when(() -> GameConfig.getServerBoolean("use_spawn_loot_on_animation")).thenReturn(true);
+            configs.when(() -> GameConfig.getServerLong("update_interval")).thenReturn(100L);
+
+            map.scheduleMobItemDrop(() -> dropped.add(0), 1_000);
+            map.addPlayer(bot);
+            verify(timer, never()).register(any(Runnable.class), eq(200L), eq(200L));
+            assertTrue(wakes.isEmpty());
+
+            map.scheduleMobItemDrop(() -> dropped.add(3), 3_000);
+            Wake stale = wakes.removeFirst();
+            assertEquals(3_000, stale.delay());
+            map.scheduleMobItemDrop(() -> dropped.add(1), 1_000);
+            map.scheduleMobItemDrop(() -> dropped.add(2), 2_000);
+            verify(stale.future()).cancel(false);
+            assertEquals(1, wakes.size());
+            Wake first = wakes.removeFirst();
+            assertEquals(1_000, first.delay());
+
+            now.set(10_999);
+            stale.action().run();
+            assertTrue(dropped.isEmpty());
+            first.action().run();
+            assertTrue(dropped.isEmpty());
+            Wake afterClockTick = wakes.removeFirst();
+            assertEquals(100, afterClockTick.delay());
+            now.set(11_099);
+            afterClockTick.action().run();
+            assertEquals(List.of(1), dropped);
+
+            Wake second = wakes.removeFirst();
+            now.set(13_000);
+            second.action().run();
+            assertEquals(List.of(1, 2, 3), dropped);
+            assertTrue(wakes.isEmpty());
+
+            map.scheduleMobItemDrop(() -> dropped.add(4), 1_000);
+            Wake disposed = wakes.removeFirst();
+            map.dispose();
+            verify(disposed.future()).cancel(false);
+            now.set(14_000);
+            disposed.action().run();
+            assertEquals(List.of(1, 2, 3), dropped);
+            assertTrue(wakes.isEmpty());
         }
     }
 

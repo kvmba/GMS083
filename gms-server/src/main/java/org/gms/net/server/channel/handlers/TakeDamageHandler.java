@@ -197,7 +197,7 @@ public final class TakeDamageHandler extends AbstractPacketHandler {
                     possibleMobSkill.get().applyEffect(chr, attacker, false, banishPlayers);
                 }
 
-                attacker.setMp(attacker.getMp() - attackInfo.getMpCon());
+                attacker.consumeMp(attackInfo.getMpCon());
                 if (chr.getBuffedValue(BuffStat.MANA_REFLECTION) != null && damage > 0 && !attacker.isBoss()) {
                     int jobid = chr.getJob().getId();
                     if (jobid == 212 || jobid == 222 || jobid == 232) {

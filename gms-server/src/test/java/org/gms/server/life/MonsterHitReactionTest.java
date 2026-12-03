@@ -72,6 +72,37 @@ class MonsterHitReactionTest {
         setter.invoke(new ServerManager(), context);
     }
 
+    @Test
+    void periodicMpRecoveryDoesNotDispatchHpHealing() {
+        MonsterStats stats = new MonsterStats();
+        stats.setHp(100);
+        stats.setMp(50);
+        stats.setLevel(15);
+        Monster recovering = new Monster(100100, stats);
+        MonsterListener listener = mock(MonsterListener.class);
+        recovering.addListener(listener);
+        recovering.setMap(map);
+        assertEquals(20, recovering.consumeMp(20));
+
+        recovering.recoverMp();
+        assertEquals(45, recovering.getMp());
+        recovering.recoverMp();
+        recovering.recoverMp();
+        assertEquals(50, recovering.getMp());
+        assertEquals(100, recovering.getHp());
+        verifyNoInteractions(listener);
+
+        recovering.applyAndGetHpDamage(20, false);
+        recovering.heal(10, 0);
+        assertEquals(90, recovering.getHp());
+        verify(listener).monsterHealed(10);
+
+        assertEquals(50, recovering.consumeMp(80));
+        recovering.disposeMapObject();
+        recovering.recoverMp();
+        assertEquals(0, recovering.getMp());
+    }
+
     @BeforeEach
     void setUp() throws ReflectiveOperationException {
         Server server = mock(Server.class);

@@ -86,6 +86,7 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -95,6 +96,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -130,7 +132,8 @@ public class MapleMap {
     private final Map<String, Integer> environment = new LinkedHashMap<>();
     private final Map<MapItem, Long> droppedItems = new LinkedHashMap<>();
     private final LinkedList<WeakReference<MapObject>> registeredDrops = new LinkedList<>();
-    private final Map<MobLootEntry, Long> mobLootEntries = new HashMap(20);
+    private final PriorityQueue<PendingMobLoot> mobLootEntries =
+            new PriorityQueue<>(Comparator.comparingLong(PendingMobLoot::dueAtMs));
     private static final long STAT_UPDATE_DELAY_MS = 200;
     private final Object statUpdateLock = new Object();
     private List<Runnable> statUpdateRunnables = new ArrayList<>();
@@ -176,7 +179,11 @@ public class MapleMap {
     private MonsterAggroCoordinator aggroMonitor = null;   // aggroMonitor activity in sync with itemMonitor
     private ScheduledFuture<?> itemMonitor = null;
     private ScheduledFuture<?> expireItemsTask = null;
+    // Delayed mob loot state is guarded by lootLock.
     private ScheduledFuture<?> mobSpawnLootTask = null;
+    private boolean mobLootActive;
+    private boolean mobLootDraining;
+    private long mobLootScheduleId;
     private short itemMonitorTimeout;
     private Pair<Integer, String> timeMob = null;
     private short mobInterval = 5000;
@@ -826,16 +833,12 @@ public class MapleMap {
 
     private void stopItemMonitor() {
         setStatUpdatesActive(false);
+        setMobLootActive(false);
         itemMonitor.cancel(false);
         itemMonitor = null;
 
         expireItemsTask.cancel(false);
         expireItemsTask = null;
-
-        if (GameConfig.getServerBoolean("use_spawn_loot_on_animation")) {
-            mobSpawnLootTask.cancel(false);
-            mobSpawnLootTask = null;
-        }
     }
 
     private void cleanItemMonitor() {
@@ -890,17 +893,7 @@ public class MapleMap {
 
             expireItemsTask = TimerManager.getInstance().register(this::makeDisappearExpiredItemDrops, GameConfig.getServerLong("item_expire_check"), GameConfig.getServerLong("item_expire_check"));
 
-            if (GameConfig.getServerBoolean("use_spawn_loot_on_animation")) {
-                lootLock.lock();
-                try {
-                    mobLootEntries.clear();
-                } finally {
-                    lootLock.unlock();
-                }
-
-                mobSpawnLootTask = TimerManager.getInstance().register(this::spawnMobItemDrops, 200, 200);
-            }
-
+            setMobLootActive(true);
             setStatUpdatesActive(true);
 
             itemMonitorTimeout = 1;
@@ -1031,62 +1024,97 @@ public class MapleMap {
         MobLootEntry mle = new MobLootEntry(droptype, mobpos, chRate, pos, dropEntry, visibleQuestEntry, otherQuestEntry, globalEntry, chr, mob);
 
         if (GameConfig.getServerBoolean("use_spawn_loot_on_animation")) {
-            int animationTime = mob.getAnimationTime("die1");
-
-            lootLock.lock();
-            try {
-                long timeNow = Server.getInstance().getCurrentTime();
-                mobLootEntries.put(mle, timeNow + Math.min(Math.max((long) (0.42 * animationTime), 1000), 3000));
-            } finally {
-                lootLock.unlock();
-            }
+            scheduleMobItemDrop(mle, Math.clamp((long) (0.42 * mob.getAnimationTime("die1")), 1_000, 3_000));
         } else {
             mle.run();
         }
     }
 
-    private void spawnMobItemDrops() {
-        Set<Entry<MobLootEntry, Long>> mleList;
-
+    void scheduleMobItemDrop(Runnable drop, long delayMs) {
         lootLock.lock();
         try {
-            if (mobLootEntries.isEmpty()) {
-                return;
+            if (!mobLootActive) return;
+            long dueAtMs = Server.getInstance().getCurrentTime() + delayMs;
+            PendingMobLoot first = mobLootEntries.peek();
+            mobLootEntries.add(new PendingMobLoot(dueAtMs, drop));
+            if (mobSpawnLootTask == null || dueAtMs < first.dueAtMs()) {
+                scheduleNextMobLoot();
             }
-
-            mleList = new HashSet<>(mobLootEntries.entrySet());
         } finally {
             lootLock.unlock();
         }
+    }
 
-        long timeNow = Server.getInstance().getCurrentTime();
-        List<MobLootEntry> toRemove = new LinkedList<>();
-        for (Entry<MobLootEntry, Long> mlee : mleList) {
-            if (mlee.getValue() < timeNow) {
-                toRemove.add(mlee.getKey());
+    private void setMobLootActive(boolean active) {
+        lootLock.lock();
+        try {
+            mobLootActive = active;
+            if (!active) {
+                mobLootEntries.clear();
+                mobLootScheduleId++;
+                if (mobSpawnLootTask != null) {
+                    mobSpawnLootTask.cancel(false);
+                    mobSpawnLootTask = null;
+                }
             }
+        } finally {
+            lootLock.unlock();
         }
+    }
 
-        if (!toRemove.isEmpty()) {
-            List<MobLootEntry> toSpawnLoot = new LinkedList<>();
+    // Caller holds lootLock. Idle maps have no pending timer.
+    private void scheduleNextMobLoot() {
+        PendingMobLoot first = mobLootEntries.peek();
+        if (!mobLootActive || mobLootDraining || first == null) return;
+        long scheduleId = mobLootScheduleId + 1;
+        long delayMs = first.dueAtMs() - Server.getInstance().getCurrentTime();
+        // The server clock advances in discrete steps. If a wake arrived early, avoid spinning
+        // on the same clock value until the next server tick.
+        delayMs = delayMs <= 0 ? 0 : Math.max(delayMs, GameConfig.getServerLong("update_interval"));
+        ScheduledFuture<?> next = TimerManager.getInstance().schedule(() -> spawnMobItemDrops(scheduleId), delayMs);
+        if (mobSpawnLootTask != null) mobSpawnLootTask.cancel(false);
+        mobSpawnLootTask = next;
+        mobLootScheduleId = scheduleId;
+    }
 
+    private void spawnMobItemDrops(long scheduleId) {
+        lootLock.lock();
+        try {
+            if (scheduleId != mobLootScheduleId) return;
+            mobSpawnLootTask = null;
+            mobLootDraining = true;
+        } finally {
+            lootLock.unlock();
+        }
+        try {
+            long now = Server.getInstance().getCurrentTime();
+            PendingMobLoot ready;
+            while ((ready = pollDueMobLoot(scheduleId, now)) != null) {
+                ready.drop().run();
+            }
+        } finally {
             lootLock.lock();
             try {
-                for (MobLootEntry mle : toRemove) {
-                    Long mler = mobLootEntries.remove(mle);
-                    if (mler != null) {
-                        toSpawnLoot.add(mle);
-                    }
-                }
+                mobLootDraining = false;
+                scheduleNextMobLoot();
             } finally {
                 lootLock.unlock();
             }
-
-            for (MobLootEntry mle : toSpawnLoot) {
-                mle.run();
-            }
         }
     }
+
+    private PendingMobLoot pollDueMobLoot(long scheduleId, long now) {
+        lootLock.lock();
+        try {
+            PendingMobLoot first = mobLootEntries.peek();
+            if (scheduleId != mobLootScheduleId || first == null || first.dueAtMs() > now) return null;
+            return mobLootEntries.remove();
+        } finally {
+            lootLock.unlock();
+        }
+    }
+
+    private record PendingMobLoot(long dueAtMs, Runnable drop) {}
 
     private List<MapItem> getDroppedItems() {
         objectRLock.lock();
@@ -4174,9 +4202,7 @@ public class MapleMap {
 
     public void mobMpRecovery() {
         for (Monster mob : this.getAllMonsters()) {
-            if (mob.isAlive()) {
-                mob.heal(0, mob.getLevel());
-            }
+            mob.recoverMp();
         }
     }
 
@@ -5003,6 +5029,7 @@ public class MapleMap {
 
         chrWLock.lock();
         try {
+            setMobLootActive(false);
             setStatUpdatesActive(false);
             aggroMonitor.dispose();
             aggroMonitor = null;
@@ -5015,11 +5042,6 @@ public class MapleMap {
             if (expireItemsTask != null) {
                 expireItemsTask.cancel(false);
                 expireItemsTask = null;
-            }
-
-            if (mobSpawnLootTask != null) {
-                mobSpawnLootTask.cancel(false);
-                mobSpawnLootTask = null;
             }
         } finally {
             chrWLock.unlock();

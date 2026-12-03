@@ -886,9 +886,8 @@ public class StatEffect {
 
                 Monster mob = (Monster) obj; // x is absorb percentage
                 if (!mob.isBoss()) {
-                    int absorbMp = Math.min((int) (mob.getMaxMp() * (getX() / 100.0)), mob.getMp());
+                    int absorbMp = mob.consumeMp((int) (mob.getMaxMp() * (getX() / 100.0)));
                     if (absorbMp > 0) {
-                        mob.setMp(mob.getMp() - absorbMp);
                         applyto.addMP(absorbMp);
                         applyto.sendPacket(PacketCreator.showOwnBuffEffect(sourceid, 1));
                         applyto.getMap().broadcastMessage(applyto, PacketCreator.showBuffEffect(applyto.getId(), sourceid, 1), false);
