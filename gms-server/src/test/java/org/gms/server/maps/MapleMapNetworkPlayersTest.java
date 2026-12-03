@@ -1,0 +1,135 @@
+package org.gms.server.maps;
+
+import org.gms.client.BotClient;
+import org.gms.client.Character;
+import org.gms.client.Client;
+import org.gms.client.inventory.Pet;
+import org.gms.config.GameConfig;
+import org.gms.manager.ServerManager;
+import org.gms.net.packet.Packet;
+import org.gms.net.server.Server;
+import org.gms.net.server.world.World;
+import org.gms.property.ServiceProperty;
+import org.gms.server.TimerManager;
+import org.gms.service.ConfigService;
+import org.gms.util.PacketCreator;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationContext;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class MapleMapNetworkPlayersTest {
+    @BeforeAll
+    static void stubHost() {
+        ApplicationContext context = mock(ApplicationContext.class, RETURNS_DEEP_STUBS);
+        ConfigService configs = mock(ConfigService.class);
+        when(configs.loadGameConfigs()).thenReturn(List.of());
+        when(context.getBean(ConfigService.class)).thenReturn(configs);
+        ServiceProperty properties = mock(ServiceProperty.class);
+        when(properties.getLanguage()).thenReturn("zh-CN");
+        when(context.getBean(ServiceProperty.class)).thenReturn(properties);
+        new ServerManager().setApplicationContext(context);
+    }
+
+    @Test
+    void spawnPacketsAndLivePresenceFollowNetworkPlayersOnThisMap() {
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        MapleMap otherInstance = new MapleMap(100000000, 0, 1, 100000000, 1);
+        map.setOnFirstUserEnter("");
+        map.setOnUserEnter("");
+        Client headless = mock(BotClient.class);
+        Character bot = character(20_001, headless);
+        Character secondBot = character(20_002, headless);
+        when(secondBot.isGM()).thenReturn(true);
+        Character player = character(1, mock(Client.class));
+        Character gm = character(2, mock(Client.class));
+        when(gm.isGM()).thenReturn(true);
+
+        World world = mock(World.class);
+        Server server = mock(Server.class);
+        TimerManager timer = mock(TimerManager.class);
+        when(server.getWorld(0)).thenReturn(world);
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class);
+             var packets = mockStatic(PacketCreator.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+
+            map.addPlayer(bot);
+            map.addPlayer(secondBot);
+            assertFalse(map.hasRealPlayers());
+            assertTrue(map.getRealPlayers().isEmpty());
+            packets.verify(() -> PacketCreator.spawnPlayerMapObject(headless, secondBot, true), never());
+            packets.clearInvocations();
+
+            map.broadcastSpawnPlayerMapObjectMessage(bot, bot, false);
+            map.broadcastGMSpawnPlayerMapObjectMessage(bot, bot, false);
+            map.broadcastUpdateCharLookMessage(bot, bot);
+            packets.verifyNoInteractions();
+
+            map.addPlayer(player);
+            map.addPlayer(gm);
+            assertTrue(map.hasRealPlayers());
+            assertEquals(List.of(player, gm), map.getRealPlayers());
+            assertFalse(otherInstance.hasRealPlayers());
+            packets.clearInvocations();
+
+            Client playerClient = player.getClient();
+            Client gmClient = gm.getClient();
+            Packet playerSpawn = mock(Packet.class);
+            Packet gmSpawn = mock(Packet.class);
+            packets.when(() -> PacketCreator.spawnPlayerMapObject(playerClient, bot, false)).thenReturn(playerSpawn);
+            packets.when(() -> PacketCreator.spawnPlayerMapObject(gmClient, bot, false)).thenReturn(gmSpawn);
+            map.broadcastSpawnPlayerMapObjectMessage(bot, bot, false);
+            map.broadcastSpawnPlayerMapObjectMessage(player, player, true);
+            map.broadcastGMSpawnPlayerMapObjectMessage(bot, bot, true);
+            packets.verify(() -> PacketCreator.spawnPlayerMapObject(playerClient, bot, false));
+            packets.verify(() -> PacketCreator.spawnPlayerMapObject(gmClient, bot, false));
+            packets.verify(() -> PacketCreator.spawnPlayerMapObject(gmClient, player, true));
+            packets.verify(() -> PacketCreator.spawnPlayerMapObject(gmClient, bot, true));
+            packets.verifyNoMoreInteractions();
+            verify(playerClient).sendPacket(playerSpawn);
+            verify(gmClient).sendPacket(gmSpawn);
+
+            map.removePlayer(player);
+            assertEquals(List.of(gm), map.getRealPlayers());
+            when(gm.getClient()).thenReturn(null);
+            Packet message = mock(Packet.class);
+            map.broadcastMessage(message);
+            map.broadcastMessage(message); // consumes the deferred disconnect from the first broadcast
+            assertFalse(map.hasRealPlayers());
+            assertTrue(map.getRealPlayers().isEmpty());
+            assertEquals(List.of(bot, secondBot), map.getAllPlayers());
+
+            when(secondBot.getClient()).thenReturn(playerClient);
+            map.addPlayer(secondBot);
+            assertEquals(List.of(secondBot), map.getRealPlayers());
+            when(secondBot.getClient()).thenReturn(headless);
+            map.addPlayer(secondBot);
+            assertFalse(map.hasRealPlayers());
+            assertEquals(List.of(bot, secondBot), map.getAllPlayers());
+        }
+    }
+
+    private static Character character(int id, Client client) {
+        Character chr = mock(Character.class);
+        when(chr.getId()).thenReturn(id);
+        when(chr.getObjectId()).thenReturn(id);
+        when(chr.getClient()).thenReturn(client);
+        when(chr.getPets()).thenReturn(new Pet[3]);
+        when(chr.getType()).thenReturn(MapObjectType.PLAYER);
+        return chr;
+    }
+}
