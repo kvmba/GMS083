@@ -131,7 +131,11 @@ public class MapleMap {
     private final Map<MapItem, Long> droppedItems = new LinkedHashMap<>();
     private final LinkedList<WeakReference<MapObject>> registeredDrops = new LinkedList<>();
     private final Map<MobLootEntry, Long> mobLootEntries = new HashMap(20);
-    private final List<Runnable> statUpdateRunnables = new ArrayList(50);
+    private static final long STAT_UPDATE_DELAY_MS = 200;
+    private final Object statUpdateLock = new Object();
+    private List<Runnable> statUpdateRunnables = new ArrayList<>();
+    private boolean statUpdatesActive;
+    private boolean statUpdateScheduled;
     private final List<Rectangle> areas = new ArrayList<>();
     private final List<Rope> ropes = new ArrayList<>();
     private FootholdTree footholds = null;
@@ -173,7 +177,6 @@ public class MapleMap {
     private ScheduledFuture<?> itemMonitor = null;
     private ScheduledFuture<?> expireItemsTask = null;
     private ScheduledFuture<?> mobSpawnLootTask = null;
-    private ScheduledFuture<?> characterStatUpdateTask = null;
     private short itemMonitorTimeout;
     private Pair<Integer, String> timeMob = null;
     private short mobInterval = 5000;
@@ -822,6 +825,7 @@ public class MapleMap {
     }
 
     private void stopItemMonitor() {
+        setStatUpdatesActive(false);
         itemMonitor.cancel(false);
         itemMonitor = null;
 
@@ -832,9 +836,6 @@ public class MapleMap {
             mobSpawnLootTask.cancel(false);
             mobSpawnLootTask = null;
         }
-
-        characterStatUpdateTask.cancel(false);
-        characterStatUpdateTask = null;
     }
 
     private void cleanItemMonitor() {
@@ -900,7 +901,7 @@ public class MapleMap {
                 mobSpawnLootTask = TimerManager.getInstance().register(this::spawnMobItemDrops, 200, 200);
             }
 
-            characterStatUpdateTask = TimerManager.getInstance().register(this::runCharacterStatUpdate, 200, 200);
+            setStatUpdatesActive(true);
 
             itemMonitorTimeout = 1;
         } finally {
@@ -4943,18 +4944,49 @@ public class MapleMap {
     }
 
     public void runCharacterStatUpdate() {
-        if (!statUpdateRunnables.isEmpty()) {
-            List<Runnable> toRun = new ArrayList<>(statUpdateRunnables);
-            statUpdateRunnables.clear();
+        runCharacterStatUpdate(false);
+    }
 
-            for (Runnable r : toRun) {
-                r.run();
-            }
+    private void runCharacterStatUpdate(boolean scheduled) {
+        List<Runnable> toRun;
+        synchronized (statUpdateLock) {
+            if ((scheduled && !statUpdatesActive) || statUpdateRunnables.isEmpty()) return;
+            toRun = statUpdateRunnables;
+            statUpdateRunnables = new ArrayList<>();
+        }
+        for (Runnable update : toRun) {
+            update.run();
         }
     }
 
-    public void registerCharacterStatUpdate(Runnable r) {
-        statUpdateRunnables.add(r);
+    public void registerCharacterStatUpdate(Runnable update) {
+        synchronized (statUpdateLock) {
+            statUpdateRunnables.add(update);
+            scheduleStatUpdate();
+        }
+    }
+
+    private void setStatUpdatesActive(boolean active) {
+        synchronized (statUpdateLock) {
+            statUpdatesActive = active;
+            scheduleStatUpdate();
+        }
+    }
+
+    // Caller holds statUpdateLock. Keep one pending or running drain per map.
+    private void scheduleStatUpdate() {
+        if (!statUpdatesActive || statUpdateScheduled || statUpdateRunnables.isEmpty()) return;
+        TimerManager.getInstance().schedule(() -> {
+            try {
+                runCharacterStatUpdate(true);
+            } finally {
+                synchronized (statUpdateLock) {
+                    statUpdateScheduled = false;
+                    scheduleStatUpdate();
+                }
+            }
+        }, STAT_UPDATE_DELAY_MS);
+        statUpdateScheduled = true;
     }
 
     public void dispose() {
@@ -4971,6 +5003,7 @@ public class MapleMap {
 
         chrWLock.lock();
         try {
+            setStatUpdatesActive(false);
             aggroMonitor.dispose();
             aggroMonitor = null;
 
@@ -4987,11 +5020,6 @@ public class MapleMap {
             if (mobSpawnLootTask != null) {
                 mobSpawnLootTask.cancel(false);
                 mobSpawnLootTask = null;
-            }
-
-            if (characterStatUpdateTask != null) {
-                characterStatUpdateTask.cancel(false);
-                characterStatUpdateTask = null;
             }
         } finally {
             chrWLock.unlock();

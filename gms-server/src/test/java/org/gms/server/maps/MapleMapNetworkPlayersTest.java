@@ -17,12 +17,19 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationContext;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -120,6 +127,57 @@ class MapleMapNetworkPlayersTest {
             map.addPlayer(secondBot);
             assertFalse(map.hasRealPlayers());
             assertEquals(List.of(bot, secondBot), map.getAllPlayers());
+        }
+    }
+
+    @Test
+    void botOnlyMapBatchesStatUpdatesOnDemand() {
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        map.setOnFirstUserEnter("");
+        map.setOnUserEnter("");
+        Character bot = character(20_001, mock(BotClient.class));
+        TimerManager timer = mock(TimerManager.class);
+        ScheduledFuture<?> task = mock(ScheduledFuture.class);
+        var scheduled = new ArrayDeque<Runnable>();
+        var applied = new ArrayList<Integer>();
+        doReturn(task).when(timer).register(any(Runnable.class), anyLong(), anyLong());
+        when(timer.schedule(any(Runnable.class), eq(200L))).thenAnswer(call -> {
+            scheduled.addLast(call.getArgument(0));
+            return task;
+        });
+
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class);
+             var packets = mockStatic(PacketCreator.class)) {
+            Server server = mock(Server.class);
+            when(server.getWorld(0)).thenReturn(mock(World.class));
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+
+            map.addPlayer(bot);
+            verify(timer, never()).register(any(Runnable.class), eq(200L), eq(200L));
+            assertTrue(scheduled.isEmpty());
+
+            map.registerCharacterStatUpdate(() -> {
+                applied.add(1);
+                map.registerCharacterStatUpdate(() -> applied.add(3));
+            });
+            map.registerCharacterStatUpdate(() -> applied.add(2));
+            assertEquals(1, scheduled.size());
+
+            scheduled.removeFirst().run();
+            assertEquals(List.of(1, 2), applied);
+            assertEquals(1, scheduled.size());
+            scheduled.removeFirst().run();
+            assertEquals(List.of(1, 2, 3), applied);
+            assertTrue(scheduled.isEmpty());
+
+            map.registerCharacterStatUpdate(() -> applied.add(4));
+            map.dispose();
+            scheduled.removeFirst().run();
+            assertEquals(List.of(1, 2, 3), applied);
+            assertTrue(scheduled.isEmpty());
         }
     }
 
