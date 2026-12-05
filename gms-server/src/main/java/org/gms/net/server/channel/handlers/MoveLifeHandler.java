@@ -73,9 +73,7 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
         monster.lockMonster();
         try {
             // Damage/removal may have completed while this packet was waiting for the lock.
-            if (!monster.isAlive() || monster.getMap() != map || map.getMapObject(objectid) != monster
-                    || monster.isHitReactionActive()) {
-                // v83 OnCtrlAck calls SetActive(1), so even an ACK would cancel the pause.
+            if (!monster.isAlive() || monster.getMap() != map || map.getMapObject(objectid) != monster) {
                 return;
             }
             banishPlayers = handleMovement(p, c, player, map, monster, moveid);
@@ -91,6 +89,7 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
 
     private List<Character> handleMovement(InPacket p, Client c, Character player, MapleMap map,
                                             Monster monster, short moveid) {
+        boolean hitReaction = monster.isHitReactionActive();
         int objectid = monster.getObjectId();
         List<Character> banishPlayers = null;
 
@@ -101,41 +100,43 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
         short pOption = p.readShort();
         p.skip(8);
 
-        if (rawActivity >= 0) {
-            rawActivity = (byte) (rawActivity & 0xFF >> 1);
+        // The wire activity includes the facing bit, so each action spans two values.
+        boolean isAttack = rawActivity >= 24 && rawActivity <= 41;
+        boolean isSkill = rawActivity >= 42 && rawActivity <= 59;
+        MobSkill cast = null;
+        if (isSkill && monster.hasSkill(skillId, skillLv)) {
+            Character controller = monster.getController();
+            if (controller == null || controller.getId() != player.getId()) {
+                return null;
+            }
+            MobSkillType type = MobSkillType.from(skillId).orElseThrow();
+            MobSkill requested = MobSkillFactory.getMobSkillOrThrow(type, skillLv);
+            if (monster.canUseSkill(requested, true)) {
+                cast = requested;
+            }
         }
-
-        boolean isAttack = inRangeInclusive(rawActivity, 24, 41);
-        boolean isSkill = inRangeInclusive(rawActivity, 42, 59);
+        if (hitReaction) {
+            // An in-flight cast has already started on the controller and consumes its cooldown.
+            // The hit interrupts its effect; even an ACK would reactivate the controller too soon.
+            return null;
+        }
 
         int useSkillId = 0;
         int useSkillLevel = 0;
-
-        if (isSkill) {
+        if (cast != null) {
             useSkillId = skillId;
             useSkillLevel = skillLv;
-
-            if (monster.hasSkill(useSkillId, useSkillLevel)) {
-                MobSkillType mobSkillType = MobSkillType.from(useSkillId).orElseThrow();
-                MobSkill toUse = MobSkillFactory.getMobSkillOrThrow(mobSkillType, useSkillLevel);
-
-                if (monster.canUseSkill(toUse, true)) {
-                    int animationTime = MonsterInformationProvider.getInstance().getMobSkillAnimationTime(toUse);
-                    if (animationTime > 0 && toUse.getType() != MobSkillType.BANISH) {
-                        toUse.applyDelayedEffect(player, monster, true, animationTime);
-                    } else {
-                        banishPlayers = new LinkedList<>();
-                        toUse.applyEffect(player, monster, true, banishPlayers);
-                    }
-                }
+            int animationTime = MonsterInformationProvider.getInstance().getMobSkillAnimationTime(cast);
+            if (animationTime > 0 && cast.getType() != MobSkillType.BANISH) {
+                cast.applyDelayedEffect(player, monster, true, animationTime);
+            } else {
+                banishPlayers = new LinkedList<>();
+                cast.applyEffect(player, monster, true, banishPlayers);
             }
-        } else {
-            int castPos = (rawActivity - 24) / 2;
-            int atkStatus = monster.canUseAttack(castPos, isSkill);
-            if (atkStatus < 1) {
-                rawActivity = -1;
-                pOption = 0;
-            }
+        } else if (isSkill || monster.canUseAttack((rawActivity - 24) / 2, false) < 1) {
+            // Keep the movement without replaying a rejected cast's animation and sound.
+            rawActivity = -1;
+            pOption = 0;
         }
 
         boolean nextMovementCouldBeSkill = !(isSkill || (pNibbles != 0));
@@ -198,9 +199,5 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
         }
 
         return banishPlayers;
-    }
-
-    private static boolean inRangeInclusive(Byte pVal, Integer pMin, Integer pMax) {
-        return !(pVal < pMin) || (pVal > pMax);
     }
 }

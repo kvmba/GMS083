@@ -10,8 +10,12 @@ import org.gms.net.opcodes.SendOpcode;
 import org.gms.net.packet.Packet;
 import org.gms.net.packet.ByteBufInPacket;
 import org.gms.net.server.Server;
+import org.gms.net.server.channel.Channel;
 import org.gms.net.server.channel.handlers.AbstractMovementPacketHandler;
 import org.gms.net.server.channel.handlers.MoveLifeHandler;
+import org.gms.net.server.services.task.channel.MobClearSkillService;
+import org.gms.net.server.services.task.channel.OverallService;
+import org.gms.net.server.services.type.ChannelServices;
 import org.gms.property.ServiceProperty;
 import org.gms.server.TimerManager;
 import org.gms.server.maps.MapleMap;
@@ -230,6 +234,66 @@ class MonsterHitReactionTest {
                 (packet(p).getShort() & 0xffff) == SendOpcode.MOVE_MONSTER_RESPONSE.getValue()));
     }
 
+    @Test
+    void papaPixiesInterruptedCastStillEnforcesTheSkillInterval() throws ReflectiveOperationException {
+        var channel = mock(Channel.class);
+        var clearSkill = mock(MobClearSkillService.class);
+        var effects = mock(OverallService.class);
+        when(map.getChannelServer()).thenReturn(channel);
+        when(channel.getServiceAccess(ChannelServices.MOB_CLEAR_SKILL)).thenReturn(clearSkill);
+        when(channel.getServiceAccess(ChannelServices.OVERALL)).thenReturn(effects);
+        var info = mock(MonsterInformationProvider.class);
+        try (var provider = mockStatic(MonsterInformationProvider.class)) {
+            provider.when(MonsterInformationProvider::getInstance).thenReturn(info);
+            mob = LifeFactory.getMonster(9300039);
+            mob.setObjectId(123);
+            mob.setPosition(new Point(40, -20));
+            mob.setMap(map);
+            useController(controller);
+            when(map.getMonsterByOid(123)).thenReturn(mob);
+            when(map.getMapObject(123)).thenReturn(mob);
+            when(client.getPlayer()).thenReturn(controller);
+
+            MobSkill slow = MobSkillFactory.getMobSkillOrThrow(MobSkillType.SLOW, 5);
+            MobSkill darkness = MobSkillFactory.getMobSkillOrThrow(MobSkillType.DARKNESS, 5);
+            int animationMs = 910;
+            when(info.getMobSkillAnimationTime(slow)).thenReturn(animationMs);
+            when(info.getMobSkillAnimationTime(darkness)).thenReturn(animationMs);
+            long nextCastAt = now.get() + animationMs + slow.getCoolTime();
+            var handler = new MoveLifeHandler();
+            mob.showHitReaction(attacker, mob.getStats().getPushedDamage(), 0);
+            handler.handlePacket(movementPacket(44, slow.getType().getId(), 5, 20), client);
+            verify(map, never()).moveMonster(any(), any());
+            verify(client, never()).sendPacket(argThat(p ->
+                    (packet(p).getShort() & 0xffff) == SendOpcode.MOVE_MONSTER_RESPONSE.getValue()));
+            verifyNoInteractions(effects);
+
+            now.addAndGet(mob.getStats().getHitAnimationTime(0));
+            pending.removeFirst().run();
+            handler.handlePacket(walkingPacket(), client);
+            verify(client).sendPacket(argThat(p ->
+                    (packet(p).getShort() & 0xffff) == SendOpcode.MOVE_MONSTER_RESPONSE.getValue()
+                            && packet(p).getShort(11) == 0));
+
+            now.set(nextCastAt - 1);
+            handler.handlePacket(movementPacket(47, darkness.getType().getId(), 5, 20), client);
+            now.incrementAndGet();
+            handler.handlePacket(movementPacket(47, darkness.getType().getId(), 5, 20), client);
+
+            var moves = ArgumentCaptor.forClass(Packet.class);
+            verify(map, times(3)).broadcastMessage(eq(controller), moves.capture(), any(Point.class));
+            ByteBuffer rejected = packet(moves.getAllValues().get(1));
+            assertEquals(-1, rejected.get(8), "cooldown must suppress the cast action");
+            assertEquals(0, rejected.getInt(9), "skill, level and option must also be cleared");
+            ByteBuffer accepted = packet(moves.getAllValues().get(2));
+            assertEquals(47, accepted.get(8), "the next real cast keeps its action and facing");
+            assertEquals(darkness.getType().getId(), accepted.get(9) & 0xff);
+            assertEquals(5, accepted.get(10));
+            assertEquals(20, accepted.getShort(11));
+            verify(effects).registerOverallAction(eq(map.getId()), any(Runnable.class), eq((long) animationMs));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2})
     void aMoveCannotReactivateAMobRemovedWhileWaitingForItsLock(int change) {
@@ -439,9 +503,14 @@ class MonsterHitReactionTest {
     }
 
     private static ByteBufInPacket walkingPacket() {
+        return movementPacket(-1, 0, 0, 0);
+    }
+
+    private static ByteBufInPacket movementPacket(int action, int skillId, int level, int option) {
         ByteBuffer p = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
-        p.putInt(123).putShort((short) 7).put((byte) 0).put((byte) -1);
-        p.putInt(0).putLong(0).put((byte) 0).putInt(0);
+        p.putInt(123).putShort((short) 7).put((byte) 0).put((byte) action);
+        p.put((byte) skillId).put((byte) level).putShort((short) option);
+        p.putLong(0).put((byte) 0).putInt(0);
         p.putShort((short) 40).putShort((short) -18);
         p.put((byte) 1).put((byte) 0);
         p.putShort((short) 120).putShort((short) -18).putInt(0);
