@@ -10,6 +10,7 @@ import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
 import org.gms.net.server.world.World;
 import org.gms.property.ServiceProperty;
+import org.gms.server.ThreadManager;
 import org.gms.server.TimerManager;
 import org.gms.service.ConfigService;
 import org.gms.util.PacketCreator;
@@ -29,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
@@ -137,10 +139,16 @@ class MapleMapNetworkPlayersTest {
         map.setOnFirstUserEnter("");
         map.setOnUserEnter("");
         Character bot = character(20_001, mock(BotClient.class));
+        ThreadManager threadManager = mock(ThreadManager.class);
         TimerManager timer = mock(TimerManager.class);
         ScheduledFuture<?> task = mock(ScheduledFuture.class);
+        var submissions = new ArrayDeque<Runnable>();
         var scheduled = new ArrayDeque<Runnable>();
         var applied = new ArrayList<Integer>();
+        doAnswer(call -> {
+            submissions.addLast(call.getArgument(0));
+            return null;
+        }).when(threadManager).newTask(any(Runnable.class));
         doReturn(task).when(timer).register(any(Runnable.class), anyLong(), anyLong());
         when(timer.schedule(any(Runnable.class), eq(200L))).thenAnswer(call -> {
             scheduled.addLast(call.getArgument(0));
@@ -148,16 +156,19 @@ class MapleMapNetworkPlayersTest {
         });
 
         try (var servers = mockStatic(Server.class);
+             var threads = mockStatic(ThreadManager.class);
              var timers = mockStatic(TimerManager.class);
              var configs = mockStatic(GameConfig.class);
              var packets = mockStatic(PacketCreator.class)) {
             Server server = mock(Server.class);
             when(server.getWorld(0)).thenReturn(mock(World.class));
             servers.when(Server::getInstance).thenReturn(server);
+            threads.when(ThreadManager::getInstance).thenReturn(threadManager);
             timers.when(TimerManager::getInstance).thenReturn(timer);
 
             map.addPlayer(bot);
             verify(timer, never()).register(any(Runnable.class), eq(200L), eq(200L));
+            assertTrue(submissions.isEmpty());
             assertTrue(scheduled.isEmpty());
 
             map.registerCharacterStatUpdate(() -> {
@@ -165,6 +176,9 @@ class MapleMapNetworkPlayersTest {
                 map.registerCharacterStatUpdate(() -> applied.add(3));
             });
             map.registerCharacterStatUpdate(() -> applied.add(2));
+            assertTrue(scheduled.isEmpty(), "registering an HP callback must not enter the timer queue");
+            assertEquals(1, submissions.size());
+            submissions.removeFirst().run();
             assertEquals(1, scheduled.size());
 
             scheduled.removeFirst().run();
@@ -173,8 +187,10 @@ class MapleMapNetworkPlayersTest {
             scheduled.removeFirst().run();
             assertEquals(List.of(1, 2, 3), applied);
             assertTrue(scheduled.isEmpty());
+            assertTrue(submissions.isEmpty());
 
             map.registerCharacterStatUpdate(() -> applied.add(4));
+            submissions.removeFirst().run();
             map.dispose();
             scheduled.removeFirst().run();
             assertEquals(List.of(1, 2, 3), applied);

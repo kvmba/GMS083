@@ -54,6 +54,7 @@ import org.gms.scripting.event.EventInstanceManager;
 import org.gms.scripting.map.MapScriptManager;
 import org.gms.server.ItemInformationProvider;
 import org.gms.server.StatEffect;
+import org.gms.server.ThreadManager;
 import org.gms.server.TimerManager;
 import org.gms.server.events.gm.Coconut;
 import org.gms.server.events.gm.Fitness;
@@ -100,6 +101,7 @@ import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
@@ -4986,33 +4988,65 @@ public class MapleMap {
     }
 
     public void registerCharacterStatUpdate(Runnable update) {
+        boolean claimed;
         synchronized (statUpdateLock) {
             statUpdateRunnables.add(update);
-            scheduleStatUpdate();
+            claimed = claimStatUpdateBatch();
         }
+        if (claimed) deferStatUpdateSubmission();
     }
 
     private void setStatUpdatesActive(boolean active) {
+        boolean claimed;
         synchronized (statUpdateLock) {
             statUpdatesActive = active;
-            scheduleStatUpdate();
+            claimed = claimStatUpdateBatch();
+        }
+        if (claimed) deferStatUpdateSubmission();
+    }
+
+    // Caller holds statUpdateLock. The claim covers handoff, timer delay, and execution.
+    private boolean claimStatUpdateBatch() {
+        if (!statUpdatesActive || statUpdateScheduled || statUpdateRunnables.isEmpty()) return false;
+        statUpdateScheduled = true;
+        return true;
+    }
+
+    private void deferStatUpdateSubmission() {
+        // HP listeners still hold character locks; submit to the timer from a different thread.
+        try {
+            ThreadManager.getInstance().newTask(this::submitStatUpdateBatch);
+        } catch (RejectedExecutionException e) {
+            statUpdateSubmissionRejected(e);
         }
     }
 
-    // Caller holds statUpdateLock. Keep one pending or running drain per map.
-    private void scheduleStatUpdate() {
-        if (!statUpdatesActive || statUpdateScheduled || statUpdateRunnables.isEmpty()) return;
-        TimerManager.getInstance().schedule(() -> {
-            try {
-                runCharacterStatUpdate(true);
-            } finally {
-                synchronized (statUpdateLock) {
-                    statUpdateScheduled = false;
-                    scheduleStatUpdate();
-                }
+    private void submitStatUpdateBatch() {
+        try {
+            TimerManager.getInstance().schedule(this::runScheduledStatUpdateBatch, STAT_UPDATE_DELAY_MS);
+        } catch (RejectedExecutionException e) {
+            statUpdateSubmissionRejected(e);
+        }
+    }
+
+    private void runScheduledStatUpdateBatch() {
+        try {
+            runCharacterStatUpdate(true);
+        } finally {
+            boolean claimed;
+            synchronized (statUpdateLock) {
+                statUpdateScheduled = false;
+                claimed = claimStatUpdateBatch();
             }
-        }, STAT_UPDATE_DELAY_MS);
-        statUpdateScheduled = true;
+            if (claimed) submitStatUpdateBatch();
+        }
+    }
+
+    private void statUpdateSubmissionRejected(RejectedExecutionException e) {
+        synchronized (statUpdateLock) {
+            statUpdateScheduled = false;
+        }
+        log.warn("地图 {} 的角色属性更新任务提交失败", mapid, e);
     }
 
     public void dispose() {
