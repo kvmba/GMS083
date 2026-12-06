@@ -28,12 +28,14 @@ import org.gms.exception.BizExceptionEnum;
 import java.util.concurrent.CompletableFuture;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 
 import lombok.Getter;
@@ -97,7 +99,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -177,9 +178,8 @@ public class Client extends ChannelInboundHandlerAdapter {
     private final Semaphore actionsSemaphore = new Semaphore(7);
     private final Lock lock = new ReentrantLock(true);
     private final Lock encoderLock = new ReentrantLock(true);
-    private final Lock announcerLock = new ReentrantLock(true);
-    private ArrayDeque<Packet> queuedPackets; // 受 announcerLock 保护，首次跨线程发包时分配。
-    private boolean packetDrainScheduled;
+    private final ConcurrentLinkedQueue<QueuedPacket> queuedPackets = new ConcurrentLinkedQueue<>();
+    private final AtomicReference<PacketDrain> pendingPacketDrain = new AtomicReference<>();
     // thanks Masterrulax & try2hack for pointing out a bottleneck issue with shared locks, shavit for noticing an opportunity for improvement
     private Calendar tempBanCalendar;
     private int votePoints;
@@ -1804,50 +1804,73 @@ public class Client extends ChannelInboundHandlerAdapter {
     }
 
     public void sendPacket(Packet packet) {
-        announcerLock.lock();
-        try {
-            var eventLoop = ioChannel.eventLoop();
-            if (eventLoop.inEventLoop()) {
-                // Netty 在 EventLoop 内直写，先发完其他线程已入队的包，避免越过旧的背包变更。
-                writeQueuedPackets();
-                ioChannel.writeAndFlush(packet);
-                return;
-            }
-            if (!packetDrainScheduled) {
-                try {
-                    eventLoop.execute(this::drainQueuedPackets);
-                } catch (RejectedExecutionException rejected) {
-                    if (!eventLoop.isShuttingDown()) {
-                        throw rejected;
-                    }
-                    return;
-                }
-                packetDrainScheduled = true;
-            }
-            if (queuedPackets == null) {
-                queuedPackets = new ArrayDeque<>();
-            }
-            queuedPackets.addLast(packet);
-        } finally {
-            announcerLock.unlock();
-        }
-    }
-
-    private void drainQueuedPackets() {
-        announcerLock.lock();
-        try {
-            packetDrainScheduled = false;
+        Objects.requireNonNull(packet);
+        var eventLoop = ioChannel.eventLoop();
+        if (eventLoop.inEventLoop()) {
+            // 先写已经入队的背包变更，仍在当前调用中直写。
             writeQueuedPackets();
-        } finally {
-            announcerLock.unlock();
+            ioChannel.writeAndFlush(packet);
+            return;
+        }
+
+        // 发包可能发生在角色 monitor 内，生产线程和 EventLoop 均不能等待发包锁。
+        var queued = new QueuedPacket(packet);
+        queuedPackets.add(queued);
+        PacketDrain drain = pendingPacketDrain.get();
+        if (drain == null) {
+            var candidate = new PacketDrain();
+            drain = pendingPacketDrain.compareAndExchange(null, candidate);
+            if (drain == null) {
+                drain = candidate;
+            }
+        }
+        if (!drain.submitted) {
+            // 只依赖已被接受的任务：一个生产者尚未完成提交时，其他生产者可以代为提交。
+            try {
+                eventLoop.execute(drain);
+                drain.submitted = true;
+            } catch (RejectedExecutionException rejected) {
+                if (!drain.submitted && queuedPackets.remove(queued) && !eventLoop.isShuttingDown()) {
+                    throw rejected;
+                }
+            }
         }
     }
 
     private void writeQueuedPackets() {
-        if (queuedPackets != null) {
-            for (Packet packet; (packet = queuedPackets.pollFirst()) != null; ) {
-                ioChannel.writeAndFlush(packet);
+        if (queuedPackets.isEmpty()) {
+            return;
+        }
+        // 划定本批；写包回调重入时可能先取走外层批次的结束标记。
+        var end = new QueuedPacket(null);
+        queuedPackets.add(end);
+        while (!end.drained) {
+            QueuedPacket queued = queuedPackets.remove();
+            if (queued.packet == null) {
+                queued.drained = true;
+            } else {
+                ioChannel.writeAndFlush(queued.packet);
             }
+        }
+    }
+
+    private final class PacketDrain implements Runnable {
+        private volatile boolean submitted;
+
+        @Override
+        public void run() {
+            if (pendingPacketDrain.compareAndSet(this, null)) {
+                writeQueuedPackets();
+            }
+        }
+    }
+
+    private static final class QueuedPacket {
+        private final Packet packet;
+        private boolean drained; // 结束标记由 EventLoop 标记。
+
+        private QueuedPacket(Packet packet) {
+            this.packet = packet;
         }
     }
 
