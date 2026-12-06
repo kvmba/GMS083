@@ -19,6 +19,7 @@
 */
 package org.gms.server.maps;
 
+import org.gms.constants.id.MapId;
 import org.gms.scripting.event.EventInstanceManager;
 
 import java.util.HashMap;
@@ -162,7 +163,9 @@ public class MapManager {
 
     public void updateMaps() {
         for (MapleMap map : getMaps().values()) {
-            map.respawn();
+            if (!MapId.isPartyNettsPyramid(map.getId()) || !map.hasPyramidParticipants()) {
+                map.respawn();
+            }
             map.mobMpRecovery();
         }
     }

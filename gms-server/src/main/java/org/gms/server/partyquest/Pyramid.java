@@ -25,9 +25,11 @@ package org.gms.server.partyquest;
 import org.gms.client.Character;
 import org.gms.constants.id.ItemId;
 import org.gms.constants.id.MapId;
+import org.gms.net.server.Server;
 import org.gms.net.server.world.Party;
 import org.gms.server.ItemInformationProvider;
 import org.gms.server.TimerManager;
+import org.gms.server.maps.MapleMap;
 import org.gms.server.quest.Quest;
 import org.gms.util.PacketCreator;
 
@@ -39,6 +41,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * @author kevintjuh93
  */
 public class Pyramid extends PartyQuest {
+    private static final int PARTY_RESPAWN_TICKS = 5;
     private static final int PROTECTOR_OF_PHARAOH_QUEST = 29932;
     private static final int PROTECTOR_OF_PHARAOH_INFO = 7760;
     private static final int PROTECTOR_OF_PHARAOH_NPC = 9000066;
@@ -65,6 +68,8 @@ public class Pyramid extends PartyQuest {
 
     ScheduledFuture<?> timer = null;
     ScheduledFuture<?> gaugeSchedule = null;
+    private volatile int partyRoomId = MapId.NONE;
+    private int partyRespawnTicks;
 
     public Pyramid(Party party, PyramidMode mode, int mapid) {
         super(party);
@@ -99,8 +104,13 @@ public class Pyramid extends PartyQuest {
                 gauge -= decrease;
                 if (gauge <= 0) {
                     warp(MapId.NETTS_PYRAMID);
+                    return;
                 }
 
+                int roomId = partyRoomId;
+                if (roomId != MapId.NONE && ++partyRespawnTicks % PARTY_RESPAWN_TICKS == 0) {
+                    getPartyRoom(roomId).respawnPyramidWave(this);
+                }
             }, 1000);
         }
     }
@@ -196,7 +206,13 @@ public class Pyramid extends PartyQuest {
         return value;
     }
 
+    private MapleMap getPartyRoom(int mapId) {
+        // A loaded room can be replaced by the map reload command during the run.
+        return Server.getInstance().getWorld(world).getChannel(channel).getMapFactory().getMap(mapId);
+    }
+
     public void warp(int mapid) {
+        partyRoomId = MapId.NONE;
         stopTimer();
         int stageOffset = mapid - map;
         boolean nextStageMap = stageOffset >= 0 && stageOffset <= 400 && stageOffset % 100 == 0;
@@ -209,12 +225,17 @@ public class Pyramid extends PartyQuest {
         if (nextStageMap) {
             stage = (byte) (stageOffset / 100);
             timer();
+            if (MapId.isPartyNettsPyramid(mapid)) {
+                partyRoomId = mapid;
+                getPartyRoom(mapid).respawn();
+            }
         } else {
             stopGaugeSchedule();
         }
     }
 
     public void leave(int mapid) {
+        partyRoomId = MapId.NONE;
         stopTimer();
         stopGaugeSchedule();
         for (Character chr : getParticipants()) {

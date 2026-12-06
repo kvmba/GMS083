@@ -74,6 +74,7 @@ import org.gms.server.life.SpawnPoint;
 import org.gms.server.partyquest.CarnivalFactory;
 import org.gms.server.partyquest.CarnivalFactory.MCSkill;
 import org.gms.server.partyquest.GuardianSpawnPoint;
+import org.gms.server.partyquest.Pyramid;
 import org.gms.util.PacketCreator;
 import org.gms.util.Pair;
 import org.gms.util.Randomizer;
@@ -103,6 +104,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -123,6 +125,7 @@ public class MapleMap {
     private final Collection<SpawnPoint> monsterSpawn = Collections.synchronizedList(new LinkedList<>());
     private final Collection<SpawnPoint> allMonsterSpawn = Collections.synchronizedList(new LinkedList<>());
     private final AtomicInteger spawnedMonstersOnMap = new AtomicInteger(0);
+    private final AtomicBoolean respawning = new AtomicBoolean();
     private final AtomicInteger droppedItemCount = new AtomicInteger(0);
     private final Collection<Character> characters = new LinkedHashSet<>();
     // 同一把角色锁维护。无连接的 BotClient 需要留在地图里，但不是广播接收者。
@@ -4149,56 +4152,72 @@ public class MapleMap {
         return 0.70 + (0.05 * Math.min(6, numPlayers));
     }
 
-    private int getNumShouldSpawn(int numPlayers) {
-        /*
-        System.out.println("----------------------------------");
-        for (SpawnPoint spawnPoint : getMonsterSpawn()) {
-            System.out.println("sp " + spawnPoint.getPosition().getX() + ", " + spawnPoint.getPosition().getY() + ": " + spawnPoint.getDenySpawn());
-        }
-        System.out.println("try " + monsterSpawn.size() + " - " + spawnedMonstersOnMap.get());
-        System.out.println("----------------------------------");
-        */
-
-        if (GameConfig.getServerBoolean("use_enable_full_respawn")) {
-            return (monsterSpawn.size() - spawnedMonstersOnMap.get());
-        }
-
-        int maxNumShouldSpawn = (int) Math.ceil(getCurrentSpawnRate(numPlayers) * monsterSpawn.size());
-        return maxNumShouldSpawn - spawnedMonstersOnMap.get();
+    private int getNumShouldSpawn(int numPlayers, boolean halfWave) {
+        int spawnPoints = monsterSpawn.size();
+        int target = GameConfig.getServerBoolean("use_enable_full_respawn")
+                ? spawnPoints : (int) Math.ceil(getCurrentSpawnRate(numPlayers) * spawnPoints);
+        int missing = target - spawnedMonstersOnMap.get();
+        return halfWave ? Math.min(missing, Math.ceilDiv(target, 2)) : missing;
     }
 
     public void respawn() {
-        if (!allowSummons) {
-            return;
-        }
+        respawn(null);
+    }
 
-        int numPlayers;
+    public void respawnPyramidWave(Pyramid pyramid) {
+        respawn(pyramid);
+    }
+
+    public boolean hasPyramidParticipants() {
         chrRLock.lock();
         try {
-            numPlayers = characters.size();
-
-            if (numPlayers == 0) {
-                return;
-            }
+            return characters.stream().anyMatch(chr -> chr.getPartyQuest() instanceof Pyramid);
         } finally {
             chrRLock.unlock();
         }
+    }
 
-        int numShouldSpawn = getNumShouldSpawn(numPlayers);
-        if (numShouldSpawn > 0) {
-            List<SpawnPoint> randomSpawn = new ArrayList<>(getMonsterSpawn());
+    private int getRespawnPlayerCount(Pyramid pyramid) {
+        chrRLock.lock();
+        try {
+            if (pyramid != null && characters.stream().noneMatch(chr -> chr.getPartyQuest() == pyramid)) {
+                return 0;
+            }
+            return characters.size();
+        } finally {
+            chrRLock.unlock();
+        }
+    }
+
+    private void respawn(Pyramid pyramid) {
+        if (!allowSummons || !respawning.compareAndSet(false, true)) {
+            return;
+        }
+
+        try {
+            int numPlayers = getRespawnPlayerCount(pyramid);
+            if (numPlayers == 0) {
+                return;
+            }
+
+            int numShouldSpawn = getNumShouldSpawn(numPlayers, pyramid != null);
+            if (numShouldSpawn <= 0) {
+                return;
+            }
+
+            List<SpawnPoint> randomSpawn = getMonsterSpawn();
             Collections.shuffle(randomSpawn);
-            short spawned = 0;
             for (SpawnPoint spawnPoint : randomSpawn) {
                 if (spawnPoint.shouldSpawn()) {
                     spawnMonster(spawnPoint.getMonster());
-                    spawned++;
 
-                    if (spawned >= numShouldSpawn) {
+                    if (--numShouldSpawn == 0) {
                         break;
                     }
                 }
             }
+        } finally {
+            respawning.set(false);
         }
     }
 

@@ -16,9 +16,12 @@ import org.gms.net.server.channel.handlers.MoveLifeHandler;
 import org.gms.net.server.services.task.channel.MobClearSkillService;
 import org.gms.net.server.services.task.channel.OverallService;
 import org.gms.net.server.services.type.ChannelServices;
+import org.gms.net.server.world.Party;
+import org.gms.net.server.world.PartyCharacter;
 import org.gms.property.ServiceProperty;
 import org.gms.server.TimerManager;
 import org.gms.server.maps.MapleMap;
+import org.gms.server.partyquest.Pyramid;
 import org.gms.service.ConfigService;
 import org.gms.util.PacketCreator;
 import org.junit.jupiter.api.AfterEach;
@@ -105,6 +108,40 @@ class MonsterHitReactionTest {
         recovering.disposeMapObject();
         recovering.recoverMp();
         assertEquals(0, recovering.getMp());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "EASY, 926020100, 926020100",
+            "HELL, 926023101, 926023501",
+            "HELL, 926023102, 926023502",
+            "HELL, 926023103, 926023503",
+            "HELL, 926023104, 926023504"
+    })
+    void pyramidKillChargesGaugeForOtherPartyMember(Pyramid.PyramidMode mode, int startMapId, int mapId) {
+        Character player = mock(Character.class);
+        Party party = mock(Party.class);
+        PartyCharacter leader = mock(PartyCharacter.class);
+        when(party.getLeader()).thenReturn(leader);
+        Pyramid pyramid = new Pyramid(party, mode, startMapId);
+        pyramid.getParticipants().addAll(List.of(player, attacker));
+        when(attacker.getPartyQuest()).thenReturn(pyramid);
+        when(attacker.getMapId()).thenReturn(mapId);
+        int pharaohMedalQuest = 29932;
+        when(attacker.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
+        when(player.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
+
+        pyramid.startGaugeSchedule();
+        var gaugeTick = ArgumentCaptor.forClass(Runnable.class);
+        verify(timer).register(gaugeTick.capture(), eq(1_000L));
+        gaugeTick.getValue().run();
+
+        assertTrue(mob.damage(attacker, mob.getHp(), false));
+
+        var updates = ArgumentCaptor.forClass(Packet.class);
+        verify(player, times(2)).sendPacket(updates.capture());
+        assertArrayEquals(PacketCreator.getEnergy("massacre_hit", 1).getBytes(), updates.getAllValues().get(0).getBytes());
+        assertArrayEquals(PacketCreator.pyramidGauge(1).getBytes(), updates.getValue().getBytes());
     }
 
     @BeforeEach

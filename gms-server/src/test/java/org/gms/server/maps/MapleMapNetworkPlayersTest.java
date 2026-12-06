@@ -5,22 +5,34 @@ import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.client.inventory.Pet;
 import org.gms.config.GameConfig;
+import org.gms.constants.id.MapId;
 import org.gms.manager.ServerManager;
 import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
+import org.gms.net.server.world.Party;
+import org.gms.net.server.world.PartyCharacter;
 import org.gms.net.server.world.World;
 import org.gms.property.ServiceProperty;
 import org.gms.server.ThreadManager;
 import org.gms.server.TimerManager;
+import org.gms.server.life.LifeFactory;
+import org.gms.server.life.Monster;
+import org.gms.server.life.MonsterStats;
+import org.gms.server.partyquest.Pyramid;
 import org.gms.service.ConfigService;
 import org.gms.util.PacketCreator;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
 
+import java.awt.Point;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -36,6 +48,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -130,6 +143,143 @@ class MapleMapNetworkPlayersTest {
             map.addPlayer(secondBot);
             assertFalse(map.hasRealPlayers());
             assertEquals(List.of(bot, secondBot), map.getAllPlayers());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2, 20, 40", "6, 25, 50"})
+    void pyramidRespawnCountsBotsAndSplitsTheFullWave(int partySize, int waveSize, int target) {
+        MapleMap room = new MapleMap(MapId.NETTS_PYRAMID_PARTY_BASE, 0, 1, MapId.NETTS_PYRAMID, 1);
+        room.setOnFirstUserEnter("");
+        room.setOnUserEnter("");
+        room.setMobCapacity(70);
+        FootholdTree footholds = new FootholdTree(new Point(-100, -100), new Point(100, 100));
+        footholds.insert(new Foothold(new Point(-100, 0), new Point(100, 0), 1));
+        room.setFootholds(footholds);
+
+        AtomicLong time = new AtomicLong(10_000);
+        Server server = mock(Server.class);
+        World world = mock(World.class);
+        TimerManager timer = mock(TimerManager.class);
+        when(server.getWorld(0)).thenReturn(world);
+        when(server.getCurrentTime()).thenAnswer(inv -> time.get());
+
+        int monsterId = 9700004;
+        MonsterStats stats = new MonsterStats();
+        stats.setHp(1);
+        Monster template = new Monster(monsterId, stats);
+        template.setPosition(new Point(0, -10));
+        Pyramid pyramid = mock(Pyramid.class);
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class);
+             var packets = mockStatic(PacketCreator.class);
+             var life = mockStatic(LifeFactory.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+            life.when(() -> LifeFactory.getMonster(monsterId)).thenAnswer(inv -> new Monster(monsterId, stats));
+
+            for (int i = 0; i < 50; i++) {
+                room.addMonsterSpawn(template, 1, -1);
+            }
+            Character player = character(1, mock(Client.class));
+            when(player.getPartyQuest()).thenReturn(pyramid);
+            room.addPlayer(player);
+            Client headless = mock(BotClient.class);
+            for (int i = 1; i < partySize; i++) {
+                room.addPlayer(character(20_000 + i, headless));
+            }
+            assertEquals(1, room.getRealPlayers().size());
+            assertEquals(partySize, room.getAllPlayers().size());
+
+            room.getAllMonsters().forEach(monster -> room.killMonster(monster, null, false));
+            room.respawnPyramidWave(pyramid);
+            assertEquals(0, room.getSpawnedMonstersOnMap());
+
+            time.addAndGet(1_000);
+            room.respawn();
+            assertEquals(target, room.getSpawnedMonstersOnMap());
+            room.getAllMonsters().forEach(monster -> room.killMonster(monster, null, false));
+
+            time.addAndGet(5_000);
+            room.respawnPyramidWave(mock(Pyramid.class));
+            assertEquals(0, room.getSpawnedMonstersOnMap());
+            room.respawnPyramidWave(pyramid);
+            assertEquals(waveSize, room.getSpawnedMonstersOnMap());
+            time.addAndGet(5_000);
+            room.respawnPyramidWave(pyramid);
+            assertEquals(target, room.getSpawnedMonstersOnMap());
+        }
+    }
+
+    @Test
+    void pyramidPartyRefillFollowsTheRunAndSkipsTheGlobalRespawn() {
+        int firstId = 926023104;
+        int nextId = firstId + 100;
+        MapleMap first = mock(MapleMap.class);
+        MapleMap reloaded = mock(MapleMap.class);
+        MapleMap next = mock(MapleMap.class);
+        MapleMap unowned = mock(MapleMap.class);
+        when(first.getId()).thenReturn(firstId);
+        when(next.getId()).thenReturn(nextId);
+        when(unowned.getId()).thenReturn(firstId + 1);
+        when(first.hasPyramidParticipants()).thenReturn(true);
+        when(next.hasPyramidParticipants()).thenReturn(true);
+
+        MapManager maps = spy(new MapManager(null, 0, 0));
+        doReturn(first).when(maps).getMap(firstId);
+        doReturn(next).when(maps).getMap(nextId);
+        doReturn(Map.of(firstId, first, nextId, next, unowned.getId(), unowned)).when(maps).getMaps();
+        maps.updateMaps();
+        verify(first, never()).respawn();
+        verify(next, never()).respawn();
+        verify(unowned).respawn();
+
+        Party party = mock(Party.class);
+        PartyCharacter leader = mock(PartyCharacter.class);
+        when(party.getLeader()).thenReturn(leader);
+        Pyramid pyramid = new Pyramid(party, Pyramid.PyramidMode.HELL, firstId);
+        pyramid.getParticipants().add(character(1, mock(Client.class)));
+
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
+        when(server.getWorld(0).getChannel(0).getMapFactory()).thenReturn(maps);
+        TimerManager timer = mock(TimerManager.class);
+        ScheduledFuture<?> gauge = mock(ScheduledFuture.class);
+        doReturn(gauge).when(timer).register(any(Runnable.class), eq(1_000L));
+
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+
+            pyramid.warp(firstId);
+            verify(first).respawn();
+            var tick = ArgumentCaptor.forClass(Runnable.class);
+            verify(timer).register(tick.capture(), eq(1_000L));
+            for (int i = 0; i < 4; i++) {
+                tick.getValue().run();
+            }
+            verify(first, never()).respawnPyramidWave(pyramid);
+            doReturn(reloaded).when(maps).getMap(firstId);
+            tick.getValue().run();
+            verify(first, never()).respawnPyramidWave(pyramid);
+            verify(reloaded).respawnPyramidWave(pyramid);
+
+            pyramid.warp(nextId);
+            verify(next).respawn();
+            for (int i = 0; i < 5; i++) {
+                tick.getValue().run();
+            }
+            verify(reloaded).respawnPyramidWave(pyramid);
+            verify(next).respawnPyramidWave(pyramid);
+
+            for (int i = 0; i < 4; i++) {
+                tick.getValue().run();
+            }
+            pyramid.leave(MapId.NETTS_PYRAMID);
+            verify(gauge).cancel(false);
+            tick.getValue().run();
+            verify(next).respawnPyramidWave(pyramid);
         }
     }
 
@@ -274,6 +424,7 @@ class MapleMapNetworkPlayersTest {
         Character chr = mock(Character.class);
         when(chr.getId()).thenReturn(id);
         when(chr.getObjectId()).thenReturn(id);
+        when(chr.getPosition()).thenReturn(new Point());
         when(chr.getClient()).thenReturn(client);
         when(chr.getPets()).thenReturn(new Pet[3]);
         when(chr.getType()).thenReturn(MapObjectType.PLAYER);

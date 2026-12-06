@@ -232,10 +232,14 @@ public class MapId {
     public static final int NETTS_PYRAMID_SOLO_BASE = 926010100;
     public static final int NETTS_PYRAMID_PARTY_BASE = 926020100;
     private static final int NETTS_PYRAMID_MIN = NETTS_PYRAMID_SOLO_BASE;
-    private static final int NETTS_PYRAMID_MAX = 926023500;
+    private static final int NETTS_PYRAMID_MAX = 926023504;
 
     public static boolean isNettsPyramid(int mapId) {
         return mapId >= NETTS_PYRAMID_MIN && mapId <= NETTS_PYRAMID_MAX;
+    }
+
+    public static boolean isPartyNettsPyramid(int mapId) {
+        return mapId >= NETTS_PYRAMID_PARTY_BASE && mapId <= NETTS_PYRAMID_MAX;
     }
 
     // Fishing
