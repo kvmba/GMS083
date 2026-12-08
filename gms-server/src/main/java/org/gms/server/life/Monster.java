@@ -257,6 +257,7 @@ public class Monster extends AbstractLoadedLife {
     public synchronized void setStartingHp(int hp) {
         stats.setHp(hp);    // refactored mob stats after non-static HP pool suggestion thanks to twigs
         this.hp.set(hp);
+        maxHpPlusHeal.set(hp);
     }
 
     public int getMaxHp() {

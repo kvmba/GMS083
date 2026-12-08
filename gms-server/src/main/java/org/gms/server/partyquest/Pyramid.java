@@ -23,11 +23,14 @@
 package org.gms.server.partyquest;
 
 import org.gms.client.Character;
+import org.gms.client.Client;
 import org.gms.constants.id.ItemId;
 import org.gms.constants.id.MapId;
+import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
 import org.gms.net.server.world.Party;
 import org.gms.server.ItemInformationProvider;
+import org.gms.server.StatEffect;
 import org.gms.server.TimerManager;
 import org.gms.server.maps.MapleMap;
 import org.gms.server.quest.Quest;
@@ -35,13 +38,13 @@ import org.gms.util.PacketCreator;
 
 import java.util.concurrent.ScheduledFuture;
 
-import static java.util.concurrent.TimeUnit.SECONDS;
-
 /**
  * @author kevintjuh93
  */
 public class Pyramid extends PartyQuest {
-    private static final int PARTY_RESPAWN_TICKS = 5;
+    private static final long STAGE_TICK_MS = 1_000;
+    private static final int PARTY_RESPAWN_SECONDS = 5;
+    private static final int[] KILL_REWARD_THRESHOLDS = {250, 500, 1_000, 1_500, 2_000, 2_500, 3_000};
     private static final int PROTECTOR_OF_PHARAOH_QUEST = 29932;
     private static final int PROTECTOR_OF_PHARAOH_INFO = 7760;
     private static final int PROTECTOR_OF_PHARAOH_NPC = 9000066;
@@ -60,97 +63,223 @@ public class Pyramid extends PartyQuest {
         }
     }
 
-    int kill = 0, miss = 0, cool = 0, exp = 0, map, count, skill = 0;
-    byte coolAdd = 5, missSub = 4, decrease = 1;//hmmm
-    short gauge;
-    byte rank, stage = 0, buffcount = 0;//buffcount includes buffs + skills
-    PyramidMode mode;
+    public record GaugeRules(int total, int decrease, int hitAdd, int coolAdd, int missSub) {}
 
-    ScheduledFuture<?> timer = null;
-    ScheduledFuture<?> gaugeSchedule = null;
-    private volatile int partyRoomId = MapId.NONE;
-    private int partyRespawnTicks;
+    private final int firstMapId;
+    private final PyramidMode mode;
+    private int kill, miss, cool, exp, skill;
+    private byte rank, stage, buffcount;
+    private int gauge;
+    private GaugeRules gaugeRules;
+    private int stageSeconds;
+    private ScheduledFuture<?> stageTimer;
+    private int pendingLeaveMap = MapId.NONE;
 
     public Pyramid(Party party, PyramidMode mode, int mapid) {
         super(party);
         this.mode = mode;
-        this.map = mapid;
+        this.firstMapId = mapid;
         for (Character chr : getParticipants()) {
             chr.setPartyQuest(this);
         }
-
-        byte plus = (byte) mode.getMode();
-        coolAdd += plus;
-        missSub += plus;
-        switch (plus) {
-            case 0:
-                decrease = 1;
-                break;
-            case 1:
-            case 2:
-                decrease = 2;
-                break;
-            case 3:
-                decrease = 3;
-                break;
-        }
     }
 
-    public void startGaugeSchedule() {
-        if (gaugeSchedule == null) {
-            gauge = 100;
-            count = 0;
-            gaugeSchedule = TimerManager.getInstance().register(() -> {
-                gauge -= decrease;
-                if (gauge <= 0) {
-                    warp(MapId.NETTS_PYRAMID);
-                    return;
-                }
+    private void tickStage(int mapId, int duration) {
+        int destination = MapId.NONE;
+        synchronized (this) {
+            if (stageTimer == null || mapId != firstMapId + stage * 100) {
+                return;
+            }
 
-                int roomId = partyRoomId;
-                if (roomId != MapId.NONE && ++partyRespawnTicks % PARTY_RESPAWN_TICKS == 0) {
-                    getPartyRoom(roomId).respawnPyramidWave(this);
-                }
-            }, 1000);
+            stageSeconds++;
+            gauge = Math.max(0, gauge - gaugeRules.decrease());
+            if (gauge == 0) {
+                broadcastGauge();
+                destination = MapId.NETTS_PYRAMID;
+            } else if (stageSeconds == duration) {
+                stage++;
+                destination = stage == 5 ? MapId.NETTS_PYRAMID : mapId + 100;
+            }
+            if (destination != MapId.NONE) {
+                stopStageTimer();
+            } else if (!MapId.isPartyNettsPyramid(mapId) || stageSeconds % PARTY_RESPAWN_SECONDS != 0) {
+                return;
+            }
+        }
+
+        // Combat calls into the quest while holding a monster lock; map operations stay outside this monitor.
+        if (destination != MapId.NONE) {
+            warp(destination);
+        } else {
+            getRoom(mapId).respawnPyramidWave(this);
         }
     }
 
     public void kill() {
-        kill++;
-        recordProtectorOfPharaohKill();
-        if (gauge < 100) {
-            count++;
-        }
-        gauge++;
-        broadcastInfo("hit", kill);
-        if (gauge >= 100) {
-            gauge = 100;
-        }
-        checkBuffs();
+        recordKill(false);
     }
 
     public void cool() {
-        cool++;
-        recordProtectorOfPharaohKill();
-        int plus = coolAdd;
-        if ((gauge + coolAdd) > 100) {
-            plus -= ((gauge + coolAdd) - 100);
-        }
-        gauge += plus;
-        count += plus;
-        if (gauge >= 100) {
-            gauge = 100;
-        }
-        broadcastInfo("cool", cool);
-        checkBuffs();
-
+        recordKill(true);
     }
 
-    public void miss() {
-        miss++;
-        count -= missSub;
-        gauge -= missSub;
+    private void recordKill(boolean coolHit) {
+        int blessingId;
+        synchronized (this) {
+            if (stageTimer == null || gauge == 0) {
+                return;
+            }
+            gauge = Math.min(gaugeRules.total(), gauge + (coolHit ? gaugeRules.coolAdd() : gaugeRules.hitAdd()));
+            if (coolHit) {
+                broadcastInfo("cool", ++cool);
+            } else {
+                broadcastInfo("hit", ++kill);
+            }
+            broadcastGauge();
+            recordProtectorOfPharaohKill();
+            blessingId = unlockKillReward();
+        }
+
+        if (blessingId != 0) {
+            StatEffect blessing = ItemInformationProvider.getInstance().getItemEffect(blessingId);
+            for (Character chr : getParticipants()) {
+                blessing.applyTo(chr);
+            }
+        }
+    }
+
+    public synchronized void miss() {
+        if (stageTimer == null || gauge == 0) {
+            return;
+        }
+        gauge = Math.max(0, gauge - gaugeRules.missSub());
+        broadcastInfo("miss", ++miss);
+        broadcastGauge();
+    }
+
+    private void startStage(int mapId, int stageIndex, GaugeRules rules) {
+        gauge = gaugeRules == null ? rules.total() : Math.min(gauge, rules.total());
+        gaugeRules = rules;
+        stage = (byte) stageIndex;
+        stageSeconds = 0;
+
+        int duration = stageDuration(stageIndex);
+        broadcastInfo("party", getParticipants().size() > 1 ? 1 : 0);
+        broadcastInfo("hit", kill);
         broadcastInfo("miss", miss);
+        broadcastInfo("cool", cool);
+        broadcastInfo("skill", skill);
+        broadcastInfo("laststage", stage);
+        broadcastGauge();
+        broadcast(PacketCreator.getClock(duration));
+        stageTimer = TimerManager.getInstance().register(() -> tickStage(mapId, duration), STAGE_TICK_MS, STAGE_TICK_MS);
+    }
+
+    private MapleMap getRoom(int mapId) {
+        // A loaded room can be replaced by the map reload command during the run.
+        return Server.getInstance().getWorld(world).getChannel(channel).getMapFactory().getMap(mapId);
+    }
+
+    private static int stageDuration(int stageIndex) {
+        return stageIndex == 0 ? 120 : 180;
+    }
+
+    private static boolean isStageOffset(int offset) {
+        return offset >= 0 && offset <= 400 && offset % 100 == 0;
+    }
+
+    public void sendEntryClock(Client client, int mapId) {
+        int stageOffset = mapId - firstMapId;
+        if (isStageOffset(stageOffset)) {
+            // The v83 field update expects a clock as soon as the client loads this room.
+            client.sendPacket(PacketCreator.getClock(stageDuration(stageOffset / 100)));
+        }
+    }
+
+    public void warp(int mapId) {
+        int stageOffset = mapId - firstMapId;
+        boolean nextStageMap = isStageOffset(stageOffset);
+        MapleMap room = nextStageMap ? getRoom(mapId) : null;
+        GaugeRules rules = nextStageMap ? room.getPyramidGaugeRules() : null;
+        if (nextStageMap && rules == null) {
+            throw new IllegalStateException("Missing Pyramid gauge data for map " + mapId);
+        }
+
+        synchronized (this) {
+            stopStageTimer();
+        }
+        for (Character chr : getParticipants()) {
+            chr.changeMap(mapId, 0);
+            if (!nextStageMap) {
+                chr.setPartyQuest(null);
+            }
+        }
+        if (nextStageMap) {
+            int leaveMap;
+            synchronized (this) {
+                leaveMap = pendingLeaveMap;
+                pendingLeaveMap = MapId.NONE;
+                if (leaveMap == MapId.NONE) {
+                    startStage(mapId, stageOffset / 100, rules);
+                }
+            }
+            if (leaveMap != MapId.NONE) {
+                warpOut(leaveMap);
+            } else if (MapId.isPartyNettsPyramid(mapId)) {
+                room.respawnPyramidWave(this);
+            }
+        }
+    }
+
+    public void leave(int mapId) {
+        synchronized (this) {
+            if (stageTimer == null) {
+                // A stage change is already moving the party. Let it process the exit after the moves.
+                pendingLeaveMap = mapId;
+                return;
+            }
+            stopStageTimer();
+        }
+        warpOut(mapId);
+    }
+
+    private void warpOut(int mapId) {
+        for (Character chr : getParticipants()) {
+            chr.setPartyQuest(null);
+            chr.changeMap(mapId, 0);
+        }
+    }
+
+    private void stopStageTimer() {
+        if (stageTimer != null) {
+            stageTimer.cancel(false);
+            stageTimer = null;
+        }
+    }
+
+    private void broadcastInfo(String info, int amount) {
+        broadcast(PacketCreator.getEnergy("massacre_" + info, amount));
+    }
+
+    private void broadcastGauge() {
+        // The v83 client draws total - elapsed * decrease + offset using the current room's clock.
+        int offset = gauge - gaugeRules.total() + stageSeconds * gaugeRules.decrease();
+        broadcast(PacketCreator.pyramidGauge(offset));
+    }
+
+    private void broadcast(Packet packet) {
+        for (Character chr : getParticipants()) {
+            chr.sendPacket(packet);
+        }
+    }
+
+    public synchronized boolean useSkill() {
+        if (stageTimer == null || gauge == 0 || skill < 1) {
+            return false;
+        }
+
+        broadcastInfo("skill", --skill);
+        return true;
     }
 
     private void recordProtectorOfPharaohKill() {
@@ -174,153 +303,20 @@ public class Pyramid extends PartyQuest {
         }
     }
 
-    public int timer() {
-        stopTimer();
-
-        int value;
-        if (stage > 0) {
-            value = 180;
-        } else {
-            value = 120;
+    private int unlockKillReward() {
+        if (buffcount == KILL_REWARD_THRESHOLDS.length || kill + cool < KILL_REWARD_THRESHOLDS[buffcount]) {
+            return 0;
         }
-
-        timer = TimerManager.getInstance().schedule(() -> {
-            byte nextStage = (byte) (stage + 1);
-            if (nextStage >= 5) {
-                stage = 5;
-                warp(MapId.NETTS_PYRAMID);
-            } else {
-                warp(map + (nextStage * 100));//Should work :D
-            }
-        }, SECONDS.toMillis(value));//, 4000
-        broadcastInfo("party", getParticipants().size() > 1 ? 1 : 0);
-        broadcastInfo("hit", kill);
-        broadcastInfo("miss", miss);
-        broadcastInfo("cool", cool);
-        broadcastInfo("skill", skill);
-        broadcastInfo("laststage", stage);
-        startGaugeSchedule();
-        for (Character chr : getParticipants()) {
-            chr.sendPacket(PacketCreator.getClock(value));
+        if (++buffcount > 1) {
+            broadcastInfo("skill", ++skill);
         }
-        return value;
-    }
-
-    private MapleMap getPartyRoom(int mapId) {
-        // A loaded room can be replaced by the map reload command during the run.
-        return Server.getInstance().getWorld(world).getChannel(channel).getMapFactory().getMap(mapId);
-    }
-
-    public void warp(int mapid) {
-        partyRoomId = MapId.NONE;
-        stopTimer();
-        int stageOffset = mapid - map;
-        boolean nextStageMap = stageOffset >= 0 && stageOffset <= 400 && stageOffset % 100 == 0;
-        for (Character chr : getParticipants()) {
-            chr.changeMap(mapid, 0);
-            if (!nextStageMap) {
-                chr.setPartyQuest(null);
-            }
-        }
-        if (nextStageMap) {
-            stage = (byte) (stageOffset / 100);
-            timer();
-            if (MapId.isPartyNettsPyramid(mapid)) {
-                partyRoomId = mapid;
-                getPartyRoom(mapid).respawn();
-            }
-        } else {
-            stopGaugeSchedule();
-        }
-    }
-
-    public void leave(int mapid) {
-        partyRoomId = MapId.NONE;
-        stopTimer();
-        stopGaugeSchedule();
-        for (Character chr : getParticipants()) {
-            chr.setPartyQuest(null);
-            chr.changeMap(mapid, 0);
-        }
-    }
-
-    private void stopTimer() {
-        if (timer != null) {
-            timer.cancel(false);
-            timer = null;
-        }
-    }
-
-    private void stopGaugeSchedule() {
-        if (gaugeSchedule != null) {
-            gaugeSchedule.cancel(false);
-            gaugeSchedule = null;
-        }
-    }
-
-    public void broadcastInfo(String info, int amount) {
-        for (Character chr : getParticipants()) {
-            chr.sendPacket(PacketCreator.getEnergy("massacre_" + info, amount));
-            chr.sendPacket(PacketCreator.pyramidGauge(count));
-        }
-    }
-
-    public boolean useSkill() {
-        if (skill < 1) {
-            return false;
-        }
-
-        skill--;
-        broadcastInfo("skill", skill);
-        return true;
-    }
-
-    public void checkBuffs() {
-        int total = (kill + cool);
-        if (buffcount == 0 && total >= 250) {
-            buffcount++;
-            ItemInformationProvider ii = ItemInformationProvider.getInstance();
-            for (Character chr : getParticipants()) {
-                ii.getItemEffect(ItemId.PHARAOHS_BLESSING_1).applyTo(chr);
-            }
-
-        } else if (buffcount == 1 && total >= 500) {
-            buffcount++;
-            skill++;
-            ItemInformationProvider ii = ItemInformationProvider.getInstance();
-            for (Character chr : getParticipants()) {
-                chr.sendPacket(PacketCreator.getEnergy("massacre_skill", skill));
-                ii.getItemEffect(ItemId.PHARAOHS_BLESSING_2).applyTo(chr);
-            }
-        } else if (buffcount == 2 && total >= 1000) {
-            buffcount++;
-            skill++;
-            ItemInformationProvider ii = ItemInformationProvider.getInstance();
-            for (Character chr : getParticipants()) {
-                chr.sendPacket(PacketCreator.getEnergy("massacre_skill", skill));
-                ii.getItemEffect(ItemId.PHARAOHS_BLESSING_3).applyTo(chr);
-            }
-        } else if (buffcount == 3 && total >= 1500) {
-            buffcount++;
-            skill++;
-            broadcastInfo("skill", skill);
-        } else if (buffcount == 4 && total >= 2000) {
-            buffcount++;
-            skill++;
-            ItemInformationProvider ii = ItemInformationProvider.getInstance();
-            for (Character chr : getParticipants()) {
-                chr.sendPacket(PacketCreator.getEnergy("massacre_skill", skill));
-                ii.getItemEffect(ItemId.PHARAOHS_BLESSING_4).applyTo(chr);
-            }
-        } else if (buffcount == 5 && total >= 2500) {
-            buffcount++;
-            skill++;
-            broadcastInfo("skill", skill);
-        } else if (buffcount == 6 && total >= 3000) {
-            buffcount++;
-            skill++;
-            broadcastInfo("skill", skill);
-        }
+        return switch (buffcount) {
+            case 1 -> ItemId.PHARAOHS_BLESSING_1;
+            case 2 -> ItemId.PHARAOHS_BLESSING_2;
+            case 3 -> ItemId.PHARAOHS_BLESSING_3;
+            case 5 -> ItemId.PHARAOHS_BLESSING_4;
+            default -> 0;
+        };
     }
 
     public void sendScore(Character chr) {

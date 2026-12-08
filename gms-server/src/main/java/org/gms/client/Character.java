@@ -86,6 +86,7 @@ import org.gms.server.partyquest.AriantColiseum;
 import org.gms.server.partyquest.MonsterCarnival;
 import org.gms.server.partyquest.MonsterCarnivalParty;
 import org.gms.server.partyquest.PartyQuest;
+import org.gms.server.partyquest.Pyramid;
 import org.gms.server.quest.Quest;
 import org.gms.server.quest.medal.DynamicHairMedal;
 import org.gms.service.*;
@@ -1810,6 +1811,9 @@ public class Character extends AbstractCharacterObject {
                 ? PacketCreator.getWarpToMap(to, spawnPortal, pos, this, fieldKey)
                 : PacketCreator.getWarpToMap(to, spawnPortal, this, fieldKey);
         warpClient.sendPacket(warpPacket);
+        if (partyQuest instanceof Pyramid pyramid) {
+            pyramid.sendEntryClock(warpClient, to.getId());
+        }
         map.removePlayer(this);
         if (client.getChannelServer().getPlayerStorage().getCharacterById(getId()) != null) {
             map = to;

@@ -31,6 +31,7 @@ import org.gms.server.life.LifeFactory;
 import org.gms.server.life.Monster;
 import org.gms.server.life.PlayerNPC;
 import org.gms.server.partyquest.GuardianSpawnPoint;
+import org.gms.server.partyquest.Pyramid;
 import org.gms.util.DatabaseConnection;
 import org.gms.util.NumberTool;
 import org.gms.util.StringUtil;
@@ -163,6 +164,16 @@ public class MapFactory {
         }
         map = new MapleMap(mapid, world, channel, DataTool.getInt("returnMap", infoData), monsterRate);
         map.setEventInstance(event);
+
+        if (MapId.isNettsPyramid(mapid)) {
+            Data gauge = mapData.getChildByPath("mobMassacre/gauge");
+            if (gauge != null) {
+                map.setPyramidGaugeRules(new Pyramid.GaugeRules(
+                        DataTool.getIntConvert("total", gauge), DataTool.getIntConvert("decrease", gauge),
+                        DataTool.getIntConvert("hitAdd", gauge), DataTool.getIntConvert("coolAdd", gauge),
+                        DataTool.getIntConvert("missSub", gauge)));
+            }
+        }
 
         String onFirstEnter = DataTool.getString(infoData.getChildByPath("onFirstUserEnter"), String.valueOf(mapid));
         map.setOnFirstUserEnter(onFirstEnter.equals("") ? String.valueOf(mapid) : onFirstEnter);

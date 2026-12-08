@@ -81,6 +81,7 @@ public abstract class AbstractDealDamageHandler extends AbstractPacketHandler {
         public int numAttacked, numDamage, numAttackedAndDamage, skill, skilllevel, stance, direction, rangedirection, charge, display;
         public Map<Integer, List<Integer>> allDamage;
         public boolean ranged, magic;
+        boolean rageOfPharaoh;
         public int speed = 4;
         public Point position = new Point();
 
@@ -314,15 +315,10 @@ public abstract class AbstractDealDamageHandler extends AbstractPacketHandler {
                     int totDamageToOneMonster = 0;
                     List<Integer> onedList = attack.allDamage.get(oned);
 
-                    if (attack.magic) { // thanks BHB, Alex (CanIGetaPR) for noticing no immunity status check here
-                        if (monster.isBuffed(MonsterStatus.MAGIC_IMMUNITY)) {
-                            // 免疫只压低已命中的伤害，MISS 保持为 0，不能据此触发敛财。
-                            onedList.replaceAll(damage -> decodeDamage(damage) > 0 ? 1 : 0);
-                        }
-                    } else {
-                        if (monster.isBuffed(MonsterStatus.WEAPON_IMMUNITY)) {
-                            onedList.replaceAll(damage -> decodeDamage(damage) > 0 ? 1 : 0);
-                        }
+                    boolean immune = monster.isBuffed(attack.magic ? MonsterStatus.MAGIC_IMMUNITY : MonsterStatus.WEAPON_IMMUNITY);
+                    if (immune) {
+                        // 免疫只压低已命中的伤害，MISS 保持为 0，不能据此触发敛财。
+                        onedList.replaceAll(damage -> decodeDamage(damage) > 0 ? 1 : 0);
                     }
 
                     if (MobId.isDojoBoss(monster.getId())) {
@@ -339,6 +335,11 @@ public abstract class AbstractDealDamageHandler extends AbstractPacketHandler {
 
                     for (Integer eachd : onedList) {
                         totDamageToOneMonster += decodeDamage(eachd);
+                    }
+                    if (attack.rageOfPharaoh && !immune && totDamageToOneMonster == 1
+                            && monster.getMaxHp() == map.getPyramidMobHp()) {
+                        // The original 1 HP in the client's WZ represents Rage's full-health hit.
+                        totDamageToOneMonster = monster.getMaxHp();
                     }
                     totDamage += totDamageToOneMonster;
                     monster.aggroMonsterDamage(player, totDamageToOneMonster);

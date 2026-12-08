@@ -76,6 +76,7 @@ public final class CloseRangeDamageHandler extends AbstractDealDamageHandler {
             if (!(chr.getPartyQuest() instanceof Pyramid pyramid) || !pyramid.useSkill()) {
                 return;
             }
+            attack.rageOfPharaoh = true;
         } else if (chr.getDojoEnergy() < 10000 && isBambooRain(attack.skill)) { // PE hacking or maybe just lagging
             return;
         }

@@ -117,6 +117,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class MapleMap {
     private static final Logger log = LoggerFactory.getLogger(MapleMap.class);
+    private static final int PYRAMID_BASE_MOB_HP = 1_000;
     private static final List<MapObjectType> rangedMapobjectTypes = Arrays.asList(MapObjectType.SHOP, MapObjectType.ITEM, MapObjectType.NPC, MapObjectType.MONSTER, MapObjectType.DOOR, MapObjectType.SUMMON, MapObjectType.REACTOR);
     private static final Map<Integer, Pair<Integer, Integer>> dropBoundsCache = new HashMap<>(100);
 
@@ -181,6 +182,8 @@ public class MapleMap {
     private int fieldType;
     private int fieldLimit = 0;
     private int mobCapacity = -1;
+    private Pyramid.GaugeRules pyramidGaugeRules;
+    private int pyramidMobHp;
     private MonsterAggroCoordinator aggroMonitor = null;   // aggroMonitor activity in sync with itemMonitor
     private ScheduledFuture<?> itemMonitor = null;
     private ScheduledFuture<?> expireItemsTask = null;
@@ -2228,6 +2231,9 @@ public class MapleMap {
         }
 
         monster.changeDifficulty(difficulty, isPq);
+        if (pyramidMobHp != 0 && monster.getMaxHp() == 1 && !monster.isBoss() && !monster.getStats().isFriendly()) {
+            monster.setStartingHp(pyramidMobHp);
+        }
 
         monster.setMap(this);
         if (getEventInstance() != null) {
@@ -3877,6 +3883,21 @@ public class MapleMap {
         this.mobCapacity = capacity;
     }
 
+    void setPyramidGaugeRules(Pyramid.GaugeRules rules) {
+        pyramidGaugeRules = rules;
+        int firstMap = MapId.isPartyNettsPyramid(mapid) ? MapId.NETTS_PYRAMID_PARTY_BASE : MapId.NETTS_PYRAMID_SOLO_BASE;
+        int difficulty = (mapid - firstMap) / 1_000 + 1;
+        pyramidMobHp = PYRAMID_BASE_MOB_HP * difficulty;
+    }
+
+    public Pyramid.GaugeRules getPyramidGaugeRules() {
+        return pyramidGaugeRules;
+    }
+
+    public int getPyramidMobHp() {
+        return pyramidMobHp;
+    }
+
     public void setBackgroundTypes(HashMap<Integer, Integer> backTypes) {
         backgroundTypes.putAll(backTypes);
     }
@@ -4152,12 +4173,14 @@ public class MapleMap {
         return 0.70 + (0.05 * Math.min(6, numPlayers));
     }
 
-    private int getNumShouldSpawn(int numPlayers, boolean halfWave) {
+    private int getNumShouldSpawn(int numPlayers) {
         int spawnPoints = monsterSpawn.size();
         int target = GameConfig.getServerBoolean("use_enable_full_respawn")
                 ? spawnPoints : (int) Math.ceil(getCurrentSpawnRate(numPlayers) * spawnPoints);
-        int missing = target - spawnedMonstersOnMap.get();
-        return halfWave ? Math.min(missing, Math.ceilDiv(target, 2)) : missing;
+        if (pyramidGaugeRules != null && mobCapacity >= 0) {
+            target = Math.min(target, mobCapacity);
+        }
+        return target - spawnedMonstersOnMap.get();
     }
 
     public void respawn() {
@@ -4200,7 +4223,7 @@ public class MapleMap {
                 return;
             }
 
-            int numShouldSpawn = getNumShouldSpawn(numPlayers, pyramid != null);
+            int numShouldSpawn = getNumShouldSpawn(numPlayers);
             if (numShouldSpawn <= 0) {
                 return;
             }

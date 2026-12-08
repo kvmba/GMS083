@@ -25,12 +25,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
 
 import java.awt.Point;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
@@ -42,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
@@ -49,6 +52,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -147,12 +151,19 @@ class MapleMapNetworkPlayersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"2, 20, 40", "6, 25, 50"})
-    void pyramidRespawnCountsBotsAndSplitsTheFullWave(int partySize, int waveSize, int target) {
-        MapleMap room = new MapleMap(MapId.NETTS_PYRAMID_PARTY_BASE, 0, 1, MapId.NETTS_PYRAMID, 1);
+    @CsvSource({
+            "926020100, 9700004, 2, 40, 1000",
+            "926020100, 9700004, 6, 50, 1000",
+            "926021201, 9700010, 6, 50, 2000",
+            "926022304, 9700016, 6, 50, 3000",
+            "926023504, 9700028, 6, 50, 4000"
+    })
+    void pyramidRespawnCountsBotsAndRefillsTheFullWave(int mapId, int monsterId, int partySize, int target, int hp) {
+        MapleMap room = new MapleMap(mapId, 0, 1, MapId.NETTS_PYRAMID, 1);
         room.setOnFirstUserEnter("");
         room.setOnUserEnter("");
         room.setMobCapacity(70);
+        room.setPyramidGaugeRules(new Pyramid.GaugeRules(200, 3, 1, 5, 10));
         FootholdTree footholds = new FootholdTree(new Point(-100, -100), new Point(100, 100));
         footholds.insert(new Foothold(new Point(-100, 0), new Point(100, 0), 1));
         room.setFootholds(footholds);
@@ -164,7 +175,6 @@ class MapleMapNetworkPlayersTest {
         when(server.getWorld(0)).thenReturn(world);
         when(server.getCurrentTime()).thenAnswer(inv -> time.get());
 
-        int monsterId = 9700004;
         MonsterStats stats = new MonsterStats();
         stats.setHp(1);
         Monster template = new Monster(monsterId, stats);
@@ -182,6 +192,8 @@ class MapleMapNetworkPlayersTest {
             for (int i = 0; i < 50; i++) {
                 room.addMonsterSpawn(template, 1, -1);
             }
+            assertEquals(50, room.getSpawnedMonstersOnMap());
+            assertTrue(room.getAllMonsters().stream().allMatch(mob -> mob.getHp() == hp && mob.getMaxHp() == hp));
             Character player = character(1, mock(Client.class));
             when(player.getPartyQuest()).thenReturn(pyramid);
             room.addPlayer(player);
@@ -205,17 +217,28 @@ class MapleMapNetworkPlayersTest {
             room.respawnPyramidWave(mock(Pyramid.class));
             assertEquals(0, room.getSpawnedMonstersOnMap());
             room.respawnPyramidWave(pyramid);
-            assertEquals(waveSize, room.getSpawnedMonstersOnMap());
+            assertEquals(target, room.getSpawnedMonstersOnMap());
+            room.getAllMonsters().forEach(monster -> room.killMonster(monster, null, false));
             time.addAndGet(5_000);
             room.respawnPyramidWave(pyramid);
             assertEquals(target, room.getSpawnedMonstersOnMap());
+            assertTrue(room.getAllMonsters().stream().allMatch(mob -> mob.getHp() == hp && mob.getMaxHp() == hp));
+            assertEquals(1, template.getMaxHp());
+
+            Monster alreadyTough = new Monster(monsterId, stats);
+            alreadyTough.setStartingHp(600);
+            alreadyTough.setPosition(template.getPosition());
+            room.spawnMonster(alreadyTough);
+            assertEquals(600, alreadyTough.getMaxHp());
         }
     }
 
-    @Test
-    void pyramidPartyRefillFollowsTheRunAndSkipsTheGlobalRespawn() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pyramidPartyRefillFollowsTheRunAndSkipsTheGlobalRespawn(boolean leaveDuringWarp) {
         int firstId = 926023104;
         int nextId = firstId + 100;
+        int lobbyId = 926010000;
         MapleMap first = mock(MapleMap.class);
         MapleMap reloaded = mock(MapleMap.class);
         MapleMap next = mock(MapleMap.class);
@@ -225,6 +248,9 @@ class MapleMapNetworkPlayersTest {
         when(unowned.getId()).thenReturn(firstId + 1);
         when(first.hasPyramidParticipants()).thenReturn(true);
         when(next.hasPyramidParticipants()).thenReturn(true);
+        var rules = new Pyramid.GaugeRules(200, 8, 1, 7, 15);
+        when(first.getPyramidGaugeRules()).thenReturn(rules);
+        when(next.getPyramidGaugeRules()).thenReturn(rules);
 
         MapManager maps = spy(new MapManager(null, 0, 0));
         doReturn(first).when(maps).getMap(firstId);
@@ -239,13 +265,27 @@ class MapleMapNetworkPlayersTest {
         PartyCharacter leader = mock(PartyCharacter.class);
         when(party.getLeader()).thenReturn(leader);
         Pyramid pyramid = new Pyramid(party, Pyramid.PyramidMode.HELL, firstId);
-        pyramid.getParticipants().add(character(1, mock(Client.class)));
+        Character player = character(1, mock(Client.class));
+        when(player.getQuestStatus(29932)).thenReturn((byte) 2);
+        pyramid.getParticipants().add(player);
+        if (leaveDuringWarp) {
+            doAnswer(call -> {
+                assertFalse(Thread.holdsLock(pyramid));
+                pyramid.leave(lobbyId);
+                return null;
+            }).when(player).changeMap(nextId, 0);
+        }
+        doAnswer(call -> {
+            assertFalse(Thread.holdsLock(pyramid));
+            return null;
+        }).when(reloaded).respawnPyramidWave(pyramid);
 
         Server server = mock(Server.class, RETURNS_DEEP_STUBS);
         when(server.getWorld(0).getChannel(0).getMapFactory()).thenReturn(maps);
         TimerManager timer = mock(TimerManager.class);
-        ScheduledFuture<?> gauge = mock(ScheduledFuture.class);
-        doReturn(gauge).when(timer).register(any(Runnable.class), eq(1_000L));
+        ScheduledFuture<?> firstTimer = mock(ScheduledFuture.class);
+        ScheduledFuture<?> nextTimer = mock(ScheduledFuture.class);
+        doReturn(firstTimer, nextTimer).when(timer).register(any(Runnable.class), eq(1_000L), eq(1_000L));
 
         try (var servers = mockStatic(Server.class);
              var timers = mockStatic(TimerManager.class)) {
@@ -253,33 +293,50 @@ class MapleMapNetworkPlayersTest {
             timers.when(TimerManager::getInstance).thenReturn(timer);
 
             pyramid.warp(firstId);
-            verify(first).respawn();
+            verify(first).respawnPyramidWave(pyramid);
             var tick = ArgumentCaptor.forClass(Runnable.class);
-            verify(timer).register(tick.capture(), eq(1_000L));
+            verify(timer).register(tick.capture(), eq(1_000L), eq(1_000L));
+            Runnable firstTick = tick.getValue();
             for (int i = 0; i < 4; i++) {
-                tick.getValue().run();
+                firstTick.run();
             }
-            verify(first, never()).respawnPyramidWave(pyramid);
+            verify(first).respawnPyramidWave(pyramid);
             doReturn(reloaded).when(maps).getMap(firstId);
-            tick.getValue().run();
-            verify(first, never()).respawnPyramidWave(pyramid);
+            firstTick.run();
+            verify(first).respawnPyramidWave(pyramid);
             verify(reloaded).respawnPyramidWave(pyramid);
 
-            pyramid.warp(nextId);
-            verify(next).respawn();
-            for (int i = 0; i < 5; i++) {
-                tick.getValue().run();
+            for (int i = 5; i < 120; i++) {
+                pyramid.cool();
+                firstTick.run();
             }
-            verify(reloaded).respawnPyramidWave(pyramid);
+            verify(player).changeMap(nextId, 0);
+            verify(firstTimer).cancel(false);
+            if (leaveDuringWarp) {
+                verify(player).changeMap(lobbyId, 0);
+                verify(player).setPartyQuest(null);
+                verify(timer).register(any(Runnable.class), eq(1_000L), eq(1_000L));
+                verify(next, never()).respawnPyramidWave(pyramid);
+                return;
+            }
+            // First five seconds drain 40; the next 115 seconds lose one point apiece after Cool.
+            verify(player).sendPacket(argThat(p -> Arrays.equals(PacketCreator.pyramidGauge(-155).getBytes(), p.getBytes())));
             verify(next).respawnPyramidWave(pyramid);
 
+            verify(timer, times(2)).register(tick.capture(), eq(1_000L), eq(1_000L));
+            Runnable nextTick = tick.getValue();
+            firstTick.run();
             for (int i = 0; i < 4; i++) {
-                tick.getValue().run();
+                nextTick.run();
             }
-            pyramid.leave(MapId.NETTS_PYRAMID);
-            verify(gauge).cancel(false);
-            tick.getValue().run();
             verify(next).respawnPyramidWave(pyramid);
+            nextTick.run();
+            verify(next, times(2)).respawnPyramidWave(pyramid);
+
+            pyramid.leave(MapId.NETTS_PYRAMID);
+            verify(nextTimer).cancel(false);
+            nextTick.run();
+            verify(next, times(2)).respawnPyramidWave(pyramid);
         }
     }
 

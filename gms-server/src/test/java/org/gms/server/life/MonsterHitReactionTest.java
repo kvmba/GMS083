@@ -4,6 +4,7 @@ import io.netty.buffer.Unpooled;
 import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.client.status.MonsterStatusEffect;
+import org.gms.constants.id.MapId;
 import org.gms.extension.runtime.HostHooks;
 import org.gms.manager.ServerManager;
 import org.gms.net.opcodes.SendOpcode;
@@ -18,6 +19,7 @@ import org.gms.net.server.services.task.channel.OverallService;
 import org.gms.net.server.services.type.ChannelServices;
 import org.gms.net.server.world.Party;
 import org.gms.net.server.world.PartyCharacter;
+import org.gms.net.server.world.World;
 import org.gms.property.ServiceProperty;
 import org.gms.server.TimerManager;
 import org.gms.server.maps.MapleMap;
@@ -39,7 +41,9 @@ import java.awt.Point;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -112,13 +116,22 @@ class MonsterHitReactionTest {
 
     @ParameterizedTest
     @CsvSource({
-            "EASY, 926020100, 926020100",
-            "HELL, 926023101, 926023501",
-            "HELL, 926023102, 926023502",
-            "HELL, 926023103, 926023503",
-            "HELL, 926023104, 926023504"
+            "EASY, 926010100, 926010100, 100, 1, 5, 4",
+            "EASY, 926020100, 926020100, 200, 3, 5, 10",
+            "HELL, 926023101, 926023501, 200, 8, 7, 15",
+            "HELL, 926023102, 926023502, 200, 8, 7, 15",
+            "HELL, 926023103, 926023503, 200, 8, 7, 15",
+            "HELL, 926023104, 926023504, 200, 8, 7, 15"
     })
-    void pyramidKillChargesGaugeForOtherPartyMember(Pyramid.PyramidMode mode, int startMapId, int mapId) {
+    void pyramidKillChargesGaugeForOtherPartyMember(Pyramid.PyramidMode mode, int startMapId, int mapId,
+                                                    int total, int decrease, int coolAdd, int missSub) {
+        World world = mock(World.class, RETURNS_DEEP_STUBS);
+        when(Server.getInstance().getWorld(0)).thenReturn(world);
+        when(world.getChannel(0).getMapFactory().getMap(mapId)).thenReturn(map);
+        when(map.getPyramidGaugeRules()).thenReturn(new Pyramid.GaugeRules(total, decrease, 1, coolAdd, missSub));
+        ScheduledFuture<?> stageTimer = mock(ScheduledFuture.class);
+        doReturn(stageTimer).when(timer).register(any(Runnable.class), eq(1_000L), eq(1_000L));
+
         Character player = mock(Character.class);
         Party party = mock(Party.class);
         PartyCharacter leader = mock(PartyCharacter.class);
@@ -131,10 +144,12 @@ class MonsterHitReactionTest {
         when(attacker.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
         when(player.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
 
-        pyramid.startGaugeSchedule();
+        pyramid.warp(mapId);
+        clearInvocations(player);
         var gaugeTick = ArgumentCaptor.forClass(Runnable.class);
-        verify(timer).register(gaugeTick.capture(), eq(1_000L));
-        gaugeTick.getValue().run();
+        verify(timer).register(gaugeTick.capture(), eq(1_000L), eq(1_000L));
+        Runnable tick = gaugeTick.getValue();
+        tick.run();
 
         assertTrue(mob.damage(attacker, mob.getHp(), false));
 
@@ -142,6 +157,17 @@ class MonsterHitReactionTest {
         verify(player, times(2)).sendPacket(updates.capture());
         assertArrayEquals(PacketCreator.getEnergy("massacre_hit", 1).getBytes(), updates.getAllValues().get(0).getBytes());
         assertArrayEquals(PacketCreator.pyramidGauge(1).getBytes(), updates.getValue().getBytes());
+
+        pyramid.miss();
+        verify(player).sendPacket(argThat(p -> Arrays.equals(PacketCreator.pyramidGauge(1 - missSub).getBytes(), p.getBytes())));
+        int failedAt = Math.ceilDiv(total + 1 - missSub, decrease);
+        for (int second = 1; second < failedAt - 1; second++) {
+            tick.run();
+        }
+        verify(player, never()).changeMap(MapId.NETTS_PYRAMID, 0);
+        tick.run();
+        verify(player).changeMap(MapId.NETTS_PYRAMID, 0);
+        verify(stageTimer).cancel(false);
     }
 
     @BeforeEach

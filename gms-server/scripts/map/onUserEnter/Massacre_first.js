@@ -1,6 +1,3 @@
 function start(ms) {
-    var py = ms.getPyramid();
-    if (py != null) {
-        py.timer();
-    }
+    // Pyramid starts the shared clock after the whole party has entered.
 }
