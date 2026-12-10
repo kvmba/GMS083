@@ -152,11 +152,11 @@ class MapleMapNetworkPlayersTest {
 
     @ParameterizedTest
     @CsvSource({
-            "926020100, 9700004, 2, 40, 1000",
-            "926020100, 9700004, 6, 50, 1000",
-            "926021201, 9700010, 6, 50, 2000",
-            "926022304, 9700016, 6, 50, 3000",
-            "926023504, 9700028, 6, 50, 4000"
+            "926020100, 9700004, 2, 40, 500",
+            "926020100, 9700004, 6, 50, 500",
+            "926021201, 9700010, 6, 50, 1000",
+            "926022304, 9700016, 6, 50, 1500",
+            "926023504, 9700028, 6, 50, 2000"
     })
     void pyramidRespawnCountsBotsAndRefillsTheFullWave(int mapId, int monsterId, int partySize, int target, int hp) {
         MapleMap room = new MapleMap(mapId, 0, 1, MapId.NETTS_PYRAMID, 1);
@@ -231,6 +231,13 @@ class MapleMapNetworkPlayersTest {
             room.spawnMonster(alreadyTough);
             assertEquals(600, alreadyTough.getMaxHp());
         }
+    }
+
+    @Test
+    void pyramidSoloUsesReducedBaseMobHp() {
+        MapleMap room = new MapleMap(MapId.NETTS_PYRAMID_SOLO_BASE, 0, 1, MapId.NETTS_PYRAMID, 1);
+        room.setPyramidGaugeRules(new Pyramid.GaugeRules(200, 3, 1, 5, 10));
+        assertEquals(500, room.getPyramidMobHp());
     }
 
     @ParameterizedTest
