@@ -1508,9 +1508,7 @@ public class Character extends AbstractCharacterObject {
                 EventInstanceManager playerEim = this.getEventInstance();
                 if (playerEim != null) {
                     playerEim.exitPlayer(this);
-                    if (playerEim.getPlayerCount() == 0) {
-                        playerEim.dispose();
-                    }
+                    playerEim.disposeIfEmpty();
                 }
 
                 // thanks Thora for finding an issue with players not being actually warped into the target event map (rather sent to the event starting map)

@@ -30,6 +30,7 @@ import org.gms.net.server.guild.Guild;
 import org.gms.net.server.world.Party;
 import org.gms.net.server.world.PartyCharacter;
 import org.gms.net.server.world.World;
+import org.gms.scripting.SynchronizedInvocable;
 import org.gms.util.I18nUtil;
 import org.gms.util.Pair;
 import org.slf4j.Logger;
@@ -61,6 +62,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  */
 public class EventManager {
     private static final Logger log = LoggerFactory.getLogger(EventManager.class);
+    private final ReentrantLock scriptInvocationLock = new ReentrantLock();
     private Invocable iv;  // 可调用的脚本引擎
     private Channel cserv;  // 频道服务器
     private World wserv;  // 世界服务器
@@ -93,7 +95,7 @@ public class EventManager {
      */
     public EventManager(Channel cserv, Invocable iv, String name) {
         this.server = Server.getInstance();
-        this.iv = iv;
+        this.iv = SynchronizedInvocable.of(iv, scriptInvocationLock);
         this.cserv = cserv;
         this.wserv = server.getWorld(cserv.getWorld());
         this.name = name;
@@ -261,6 +263,10 @@ public class EventManager {
      */
     public Invocable getIv() {
         return iv;
+    }
+
+    Lock scriptInvocationLock() {
+        return scriptInvocationLock;
     }
 
     /**

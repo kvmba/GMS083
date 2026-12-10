@@ -106,15 +106,18 @@ public class EventInstanceManager {
     private final Lock readLock;
     private final Lock writeLock;
 
+    // 与脚本引擎共用可重入锁。脚本可回调 Java，副本状态锁内不得等待脚本。
+    private final Lock scriptInvocationLock;
     private final Lock propertyLock = new ReentrantLock(true);// 属性操作锁
     private final Lock scriptLock = new ReentrantLock(true);// 脚本操作锁
 
     private ScheduledFuture<?> event_schedule = null;// 事件调度任务
 
     // 状态标志
-    private boolean disposed = false; // 是否已销毁
+    private boolean closing; // 由 writeLock 保护，销毁开始后禁止新成员加入
+    private volatile boolean disposed = false; // 销毁脚本执行完毕后不再分派回调
     private boolean eventCleared = false; // 事件是否完成
-    private boolean eventStarted = false; // 事件是否开始
+    private volatile boolean eventStarted = false; // 事件是否开始
 
     // 奖励相关配置
     private final Map<Integer, List<Integer>> collectionSet = new HashMap<>(GameConfig.getServerInt("max_event_levels"));
@@ -141,6 +144,7 @@ public class EventInstanceManager {
      */
     public EventInstanceManager(EventManager em, String name) {
         this.em = em;
+        this.scriptInvocationLock = em.scriptInvocationLock();
         this.name = name;
         this.ess = new EventScriptScheduler();
         this.mapManager = new MapManager(this, em.getWorldServer().getId(), em.getChannelServer().getId());
@@ -255,14 +259,15 @@ public class EventInstanceManager {
     }
 
     public Object invokeScriptFunction(String name, Object... args) throws ScriptException, NoSuchMethodException {
-        if (!disposed) {
-            return em.getIv().invokeFunction(name, args);
-        } else {
-            return null;
+        scriptInvocationLock.lock();
+        try {
+            return disposed ? null : em.getIv().invokeFunction(name, args);
+        } finally {
+            scriptInvocationLock.unlock();
         }
     }
 
-    public synchronized void registerPlayer(final Character chr) {
+    public void registerPlayer(final Character chr) {
         registerPlayer(chr, true);
     }
 
@@ -314,31 +319,37 @@ public class EventInstanceManager {
      * @param chr 要注册的玩家角色
      * @param runEntryScript 是否执行入口脚本
      */
-    public synchronized void registerPlayer(final Character chr, boolean runEntryScript) {
-        if (chr == null
-                || !admitsParticipant(chr.isLoggedInWorld(), HostHooks.isArtificial(chr))
-                || disposed) {
+    public void registerPlayer(final Character chr, boolean runEntryScript) {
+        if (!runEntryScript) {
+            addPlayer(chr);
             return;
         }
 
-        writeLock.lock(); // 获取写锁
+        scriptInvocationLock.lock();
         try {
-            if (chars.containsKey(chr.getId())) {
-                return; // 已注册则返回
+            if (addPlayer(chr)) {
+                invokeScriptFunction("playerEntry", EventInstanceManager.this, chr);
             }
-
-            chars.put(chr.getId(), chr); // 添加玩家到集合
-            chr.setEventInstance(this); // 设置玩家事件实例
+        } catch (ScriptException | NoSuchMethodException ex) {
+            ex.printStackTrace();
         } finally {
-            writeLock.unlock(); // 释放写锁
+            scriptInvocationLock.unlock();
         }
+    }
 
-        if (runEntryScript) {
-            try {
-                invokeScriptFunction("playerEntry", EventInstanceManager.this, chr);// 调用玩家进入脚本函数
-            } catch (ScriptException | NoSuchMethodException ex) {
-                ex.printStackTrace();
+    private boolean addPlayer(Character chr) {
+        if (chr == null || !admitsParticipant(chr.isLoggedInWorld(), HostHooks.isArtificial(chr))) {
+            return false;
+        }
+        writeLock.lock();
+        try {
+            if (closing || chars.putIfAbsent(chr.getId(), chr) != null) {
+                return false;
             }
+            chr.setEventInstance(this);
+            return true;
+        } finally {
+            writeLock.unlock();
         }
     }
 
@@ -550,14 +561,23 @@ public class EventInstanceManager {
         } // optional
     }
 
-    public synchronized void changedLeader(final PartyCharacter ldr) {
+    public void changedLeader(final PartyCharacter ldr) {
+        scriptInvocationLock.lock();
         try {
-            invokeScriptFunction("changedLeader", EventInstanceManager.this, ldr);
-        } catch (ScriptException | NoSuchMethodException ex) {
-            ex.printStackTrace();
+            try {
+                invokeScriptFunction("changedLeader", EventInstanceManager.this, ldr);
+            } catch (ScriptException | NoSuchMethodException ex) {
+                ex.printStackTrace();
+            }
+            writeLock.lock();
+            try {
+                leaderId = ldr.getId();
+            } finally {
+                writeLock.unlock();
+            }
+        } finally {
+            scriptInvocationLock.unlock();
         }
-
-        leaderId = ldr.getId();
     }
 
     public void monsterKilled(final Monster mob, final boolean hasKiller) {
@@ -656,9 +676,9 @@ public class EventInstanceManager {
 
     public void monsterKilled(Character chr, final Monster mob) {
         try {
-            final int inc = (int) invokeScriptFunction("monsterValue", EventInstanceManager.this, mob.getId());
+            Integer inc = (Integer) invokeScriptFunction("monsterValue", EventInstanceManager.this, mob.getId());
 
-            if (inc != 0) {
+            if (inc != null && inc != 0) {
                 Integer kc = killCount.get(chr);
                 if (kc == null) {
                     kc = inc;
@@ -681,30 +701,56 @@ public class EventInstanceManager {
     }
 
     public void dispose() {
-        readLock.lock();
-        try {
-            for (Character chr : chars.values()) {
-                chr.setEventInstance(null);
-            }
-        } finally {
-            readLock.unlock();
-        }
-
-        dispose(false);
+        dispose(false, true);
     }
 
-    public synchronized void dispose(boolean shutdown) {    // should not trigger any event script method after disposed
-        if (disposed) {
-            return;
-        }
+    public void dispose(boolean shutdown) {
+        dispose(false, false);
+    }
 
+    /** 只销毁空副本：空队检查和禁止加入由同一把状态锁保护。 */
+    public void disposeIfEmpty() {
+        dispose(true, false);
+    }
+
+    private void dispose(boolean onlyIfEmpty, boolean detachBeforeScript) {
+        scriptInvocationLock.lock();
         try {
-            invokeScriptFunction("dispose", EventInstanceManager.this);
-        } catch (ScriptException | NoSuchMethodException ex) {
-            ex.printStackTrace();
+            if (!beginDisposal(onlyIfEmpty, detachBeforeScript)) {
+                return;
+            }
+            try {
+                invokeScriptFunction("dispose", EventInstanceManager.this);
+            } catch (ScriptException | NoSuchMethodException ex) {
+                ex.printStackTrace();
+            } finally {
+                disposed = true;
+                finishDisposal();
+            }
+        } finally {
+            scriptInvocationLock.unlock();
         }
-        disposed = true;
+    }
 
+    private boolean beginDisposal(boolean onlyIfEmpty, boolean detachBeforeScript) {
+        writeLock.lock();
+        try {
+            if (closing || (onlyIfEmpty && !chars.isEmpty())) {
+                return false;
+            }
+            closing = true;
+            if (detachBeforeScript) {
+                for (Character chr : chars.values()) {
+                    chr.setEventInstance(null);
+                }
+            }
+            return true;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private void finishDisposal() {
         ess.dispose();
 
         writeLock.lock();
@@ -1170,13 +1216,15 @@ public class EventInstanceManager {
         }
     }
 
-    public final synchronized void startEvent() {
-        eventStarted = true;
-
+    public final void startEvent() {
+        scriptInvocationLock.lock();
         try {
+            eventStarted = true;
             invokeScriptFunction("afterSetup", EventInstanceManager.this);
         } catch (ScriptException | NoSuchMethodException ex) {
             ex.printStackTrace();
+        } finally {
+            scriptInvocationLock.unlock();
         }
     }
 
@@ -1523,44 +1571,55 @@ public class EventInstanceManager {
     }
 
     // 添加通报伤害排名的方法
-    public synchronized void broadcastDamageRanking() {
-        if (!GameConfig.getServerBoolean("damage_ranking")) {
-            log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug1"));
-            return;
-        }
-        if (!recordDamage) {
-            log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug2"));
-            return;
-        }
-        if (playerDamage.isEmpty()) {
-            log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug3"));
-            return;
-        }
-
-        // 按伤害值降序排序
-        List<Map.Entry<Integer, Long>> sorted = new ArrayList<>(playerDamage.entrySet());
-        sorted.sort((e1, e2) -> e2.getValue().compareTo(e1.getValue()));
-
-        long totalDamage = sorted.stream().mapToLong(Map.Entry::getValue).sum();
-
-        dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message1"));
-        dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message2", totalDamage));
-        int rank = 1;
-        for (Map.Entry<Integer, Long> entry : sorted) {
-            if (rank > 5) break;
-            int cid = entry.getKey();
-            String name = playerNames.get(cid);
-            if (name == null) {
-                name = I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message4");   // fallback，理论上不会发生
+    public void broadcastDamageRanking() {
+        scriptInvocationLock.lock();
+        try {
+            if (!GameConfig.getServerBoolean("damage_ranking")) {
+                log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug1"));
+                return;
             }
-            dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message3", rank, name, entry.getValue()));
-            rank++;
+            if (!recordDamage) {
+                log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug2"));
+                return;
+            }
+            if (playerDamage.isEmpty()) {
+                log.debug(I18nUtil.getLogMessage("EventInstanceManager.broadcastDamageRanking.debug3"));
+                return;
+            }
+
+            // 按伤害值降序排序
+            List<Map.Entry<Integer, Long>> sorted = new ArrayList<>(playerDamage.entrySet());
+            sorted.sort((e1, e2) -> e2.getValue().compareTo(e1.getValue()));
+
+            long totalDamage = sorted.stream().mapToLong(Map.Entry::getValue).sum();
+
+            dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message1"));
+            dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message2", totalDamage));
+            int rank = 1;
+            for (Map.Entry<Integer, Long> entry : sorted) {
+                if (rank > 5) break;
+                int cid = entry.getKey();
+                String name = playerNames.get(cid);
+                if (name == null) {
+                    name = I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message4");   // fallback，理论上不会发生
+                }
+                dropMessage(6, I18nUtil.getMessage("EventInstanceManager.broadcastDamageRanking.message3", rank, name, entry.getValue()));
+                rank++;
+            }
+            dropMessage(6, "==============================");
+        } finally {
+            scriptInvocationLock.unlock();
         }
-        dropMessage(6, "==============================");
     }
-    public synchronized void clearDamage() {
-        recordDamage = false;
-        playerDamage.clear();
-        playerNames.clear();
+
+    public void clearDamage() {
+        scriptInvocationLock.lock();
+        try {
+            recordDamage = false;
+            playerDamage.clear();
+            playerNames.clear();
+        } finally {
+            scriptInvocationLock.unlock();
+        }
     }
 }
