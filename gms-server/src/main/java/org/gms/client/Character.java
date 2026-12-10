@@ -3920,8 +3920,12 @@ public class Character extends AbstractCharacterObject {
             this.getMapleMount().setActive(false);
         }
 
-        if (!overwrite) {
-            removedStats.addAll(buffstats.keySet());
+        removedStats.addAll(buffstats.keySet());
+        if (overwrite) {
+            // 新增益只会刷新自己的状态；其余被移除的旧状态仍需通知客户端。
+            for (Pair<BuffStat, Integer> statup : effect.getStatups()) {
+                removedStats.remove(statup.getLeft());
+            }
         }
 
         return toCancel;
