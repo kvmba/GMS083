@@ -217,12 +217,7 @@ public final class PlayerLoggedinHandler extends AbstractPacketHandler {
                         return;
                     }
                     if (inMemoryMigration) {
-                        synchronized (player) {
-                            if (player.getClient() != sourceClient || !sourceClient.isInMemoryTransition()) {
-                                throw new IllegalStateException(I18nUtil.getExceptionMessage("CHARACTER_SAVE_UNAVAILABLE"));
-                            }
-                            player.newClient(c);
-                        }
+                        player.newClient(c, sourceClient, true);
                     } else if (!c.updateLoginState(Client.LOGIN_LOGGEDIN)) {
                         c.disconnect(true, false);
                         return;
@@ -241,7 +236,7 @@ public final class PlayerLoggedinHandler extends AbstractPacketHandler {
             if (!newcomer) {
                 c.setLanguage(sourceClient.getLanguage());
                 c.setCharacterSlots((byte) sourceClient.getCharacterSlots());
-                if (!inMemoryMigration) player.newClient(c);
+                if (!inMemoryMigration) player.newClient(c, sourceClient, false);
                 SessionCoordinator.getInstance().updateOnlineClient(c);
             }
 
