@@ -256,7 +256,7 @@ function giveRandomEventReward(eim, player) {
 }
 
 function clearPQ(eim) {
-    eim.stopEventTimer();
+    eim.restartEventTimer(3 * 60000);
     eim.setEventCleared();
 
     eim.applyEventPlayersItemBuff(2022437);
