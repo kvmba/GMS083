@@ -6,6 +6,7 @@ import org.gms.client.Client;
 import org.gms.client.inventory.Pet;
 import org.gms.config.GameConfig;
 import org.gms.constants.id.MapId;
+import org.gms.constants.id.MobId;
 import org.gms.manager.ServerManager;
 import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
@@ -17,6 +18,7 @@ import org.gms.server.ThreadManager;
 import org.gms.server.TimerManager;
 import org.gms.server.life.LifeFactory;
 import org.gms.server.life.Monster;
+import org.gms.server.life.MonsterInformationProvider;
 import org.gms.server.life.MonsterStats;
 import org.gms.server.partyquest.Pyramid;
 import org.gms.service.ConfigService;
@@ -216,8 +218,12 @@ class MapleMapNetworkPlayersTest {
             time.addAndGet(5_000);
             room.respawnPyramidWave(mock(Pyramid.class));
             assertEquals(0, room.getSpawnedMonstersOnMap());
+            Monster obstacle = new Monster(MobId.PHARAOH_YETI_DELAYED, stats);
+            obstacle.getStats().setBoss(true);
+            obstacle.setPosition(template.getPosition());
+            room.spawnMonster(obstacle);
             room.respawnPyramidWave(pyramid);
-            assertEquals(target, room.getSpawnedMonstersOnMap());
+            assertEquals(target + 1, room.getSpawnedMonstersOnMap());
             room.getAllMonsters().forEach(monster -> room.killMonster(monster, null, false));
             time.addAndGet(5_000);
             room.respawnPyramidWave(pyramid);
@@ -295,12 +301,15 @@ class MapleMapNetworkPlayersTest {
         doReturn(firstTimer, nextTimer).when(timer).register(any(Runnable.class), eq(1_000L), eq(1_000L));
 
         try (var servers = mockStatic(Server.class);
-             var timers = mockStatic(TimerManager.class)) {
+             var timers = mockStatic(TimerManager.class);
+             var provider = mockStatic(MonsterInformationProvider.class)) {
             servers.when(Server::getInstance).thenReturn(server);
             timers.when(TimerManager::getInstance).thenReturn(timer);
+            provider.when(MonsterInformationProvider::getInstance).thenReturn(mock(MonsterInformationProvider.class));
 
             pyramid.warp(firstId);
             verify(first).respawnPyramidWave(pyramid);
+            verify(first, never()).spawnMonsterOnGroundBelow(any(Monster.class), any(Point.class));
             var tick = ArgumentCaptor.forClass(Runnable.class);
             verify(timer).register(tick.capture(), eq(1_000L), eq(1_000L));
             Runnable firstTick = tick.getValue();
@@ -324,6 +333,7 @@ class MapleMapNetworkPlayersTest {
                 verify(player).setPartyQuest(null);
                 verify(timer).register(any(Runnable.class), eq(1_000L), eq(1_000L));
                 verify(next, never()).respawnPyramidWave(pyramid);
+                verify(next, never()).spawnMonsterOnGroundBelow(any(Monster.class), any(Point.class));
                 return;
             }
             // First five seconds drain 40; the next 115 seconds lose one point apiece after Cool.
@@ -344,6 +354,97 @@ class MapleMapNetworkPlayersTest {
             verify(nextTimer).cancel(false);
             nextTick.run();
             verify(next, times(2)).respawnPyramidWave(pyramid);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "926010100, 926010200, 0, 1",
+            "926020100, 926020300, 1, 0",
+            "926021102, 926021402, 1, 1",
+            "926023104, 926023504, 2, 0"
+    })
+    void pyramidYetisFollowTheStageClockAndOnlyRageClearsThem(int firstId, int mapId, int visible, int delayed)
+            throws ReflectiveOperationException {
+        MapleMap room = new MapleMap(mapId, 0, 0, MapId.NETTS_PYRAMID, 1);
+        room.setPyramidGaugeRules(new Pyramid.GaugeRules(200, 1, 1, 5, 10));
+        FootholdTree ground = new FootholdTree(new Point(-500, -300), new Point(500, 150));
+        ground.insert(new Foothold(new Point(-460, 125), new Point(460, 125), 1));
+        room.setFootholds(ground);
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
+        when(server.getWorld(0).getChannel(0).getMapFactory().getMap(mapId)).thenReturn(room);
+        TimerManager timer = mock(TimerManager.class);
+        var clock = ArgumentCaptor.forClass(Runnable.class);
+        doReturn(mock(ScheduledFuture.class)).when(timer).register(clock.capture(), eq(1_000L), eq(1_000L));
+        Party party = mock(Party.class);
+        when(party.getLeader()).thenReturn(mock(PartyCharacter.class));
+        Pyramid pyramid = new Pyramid(party, Pyramid.PyramidMode.EASY, firstId);
+        Character player = character(1, mock(Client.class));
+        when(player.getMap()).thenReturn(room);
+        when(player.getMapId()).thenReturn(mapId);
+        when(player.getPartyQuest()).thenReturn(pyramid);
+        pyramid.getParticipants().add(player);
+
+        // Load the real WZ forms and revive links, without the global drop database.
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var provider = mockStatic(MonsterInformationProvider.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+            provider.when(MonsterInformationProvider::getInstance).thenReturn(mock(MonsterInformationProvider.class));
+            pyramid.warp(mapId);
+            Runnable tick = clock.getValue();
+            assertFalse(pyramid.useSkill());
+            assertEquals(visible, room.countMonster(MobId.PHARAOH_YETI));
+            assertEquals(delayed, room.countMonster(MobId.PHARAOH_YETI_DELAYED));
+            if (delayed > 0) {
+                room.damageMonster(player, room.getMonsterById(MobId.PHARAOH_YETI_DELAYED), 1);
+            }
+            for (int second = 1; second < 90; second++) {
+                tick.run();
+            }
+            assertEquals(delayed, room.countMonster(MobId.PHARAOH_YETI_DELAYED));
+            tick.run();
+            int total = visible + delayed;
+            assertEquals(total, room.countMonster(MobId.PHARAOH_YETI));
+            Monster yeti = room.getMonsterById(MobId.PHARAOH_YETI);
+            room.damageMonster(player, yeti, 10_000);
+            assertEquals(1, yeti.getHp());
+            verify(player).sendPacket(argThat(p -> Arrays.equals(PacketCreator.pyramidGauge(-10).getBytes(), p.getBytes())));
+
+            var skill = Pyramid.class.getDeclaredField("skill");
+            skill.setAccessible(true);
+            skill.setInt(pyramid, 1);
+            yeti.setPosition(new Point(0, 128)); // movement packet slightly below the floor
+            assertTrue(pyramid.useSkill());
+            assertFalse(pyramid.useSkill());
+            assertEquals(0, room.countMonster(MobId.PHARAOH_YETI));
+            room.damageMonster(player, room.getMonsterById(MobId.PHARAOH_YETI_RECOVERING), 0);
+            for (int second = 1; second < 15; second++) {
+                tick.run();
+            }
+            assertEquals(total, room.countMonster(MobId.PHARAOH_YETI_RECOVERING));
+            tick.run();
+            assertEquals(total, room.countMonster(MobId.PHARAOH_YETI));
+            assertEquals(total, room.getSpawnedMonstersOnMap());
+            Packet extraMiss = PacketCreator.getEnergy("massacre_miss", 2);
+            verify(player, never()).sendPacket(argThat(p -> Arrays.equals(extraMiss.getBytes(), p.getBytes())));
+
+            skill.setInt(pyramid, 1);
+            assertTrue(pyramid.useSkill());
+            pyramid.warp(MapId.NETTS_PYRAMID);
+            assertTrue(room.getAllMonsters().isEmpty());
+            Pyramid nextRun = new Pyramid(party, Pyramid.PyramidMode.EASY, firstId);
+            nextRun.getParticipants().add(player);
+            when(player.getPartyQuest()).thenReturn(nextRun);
+            nextRun.warp(mapId);
+            for (int second = 0; second < 90; second++) {
+                tick.run(); // the previous run's callback cannot advance or repopulate this room
+            }
+            assertEquals(visible, room.countMonster(MobId.PHARAOH_YETI));
+            assertEquals(total, room.getSpawnedMonstersOnMap());
+            nextRun.leave(926010000);
+            assertTrue(room.getAllMonsters().isEmpty());
         }
     }
 

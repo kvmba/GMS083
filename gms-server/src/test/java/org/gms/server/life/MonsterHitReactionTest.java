@@ -144,7 +144,10 @@ class MonsterHitReactionTest {
         when(attacker.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
         when(player.getQuestStatus(pharaohMedalQuest)).thenReturn((byte) 2);
 
-        pyramid.warp(mapId);
+        try (var provider = mockStatic(MonsterInformationProvider.class)) {
+            provider.when(MonsterInformationProvider::getInstance).thenReturn(mock(MonsterInformationProvider.class));
+            pyramid.warp(mapId);
+        }
         clearInvocations(player);
         var gaugeTick = ArgumentCaptor.forClass(Runnable.class);
         verify(timer).register(gaugeTick.capture(), eq(1_000L), eq(1_000L));

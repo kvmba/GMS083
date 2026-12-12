@@ -440,9 +440,14 @@ public class Monster extends AbstractLoadedLife {
                 return false;
             }
 
-            Pyramid pyramid = null;
-            if (attacker.getPartyQuest() instanceof Pyramid && MapId.isNettsPyramid(attacker.getMapId())) {
-                pyramid = (Pyramid) attacker.getPartyQuest();
+            Pyramid pyramid = attacker.getPartyQuest() instanceof Pyramid run
+                    && MapId.isNettsPyramid(attacker.getMapId()) ? run : null;
+            if (MobId.isPharaohYeti(getId()) && MapId.isNettsPyramid(map.getId())) {
+                // Rage is handled by the stage, including Yetis omitted from the attack packet.
+                if (getId() == MobId.PHARAOH_YETI && pyramid != null && attacker.getMap() == map) {
+                    pyramid.miss();
+                }
+                return false;
             }
 
             if (damage > 0) {

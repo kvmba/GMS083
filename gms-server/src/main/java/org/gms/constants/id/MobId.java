@@ -79,6 +79,15 @@ public class MobId {
     public static final int POISON_FLOWER = 9300175;
     public static final int P_JUNIOR = 9500336;
 
+    // Nett's Pyramid: the visible obstacle and its two timed forms.
+    public static final int PHARAOH_YETI = 9700021;
+    public static final int PHARAOH_YETI_RECOVERING = 9700022;
+    public static final int PHARAOH_YETI_DELAYED = 9700023;
+
+    public static boolean isPharaohYeti(int mobId) {
+        return mobId >= PHARAOH_YETI && mobId <= PHARAOH_YETI_DELAYED;
+    }
+
     // Friendly mobs
     public static final int WATCH_HOG = 9300102;
     public static final int MOON_BUNNY = 9300061;

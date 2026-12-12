@@ -1329,11 +1329,15 @@ public class MapleMap {
 
     public int countMonster(int minid, int maxid) {
         int count = 0;
-        for (MapObject m : getMapObjectsInRange(new Point(0, 0), Double.POSITIVE_INFINITY, Arrays.asList(MapObjectType.MONSTER))) {
-            Monster mob = (Monster) m;
-            if (mob.getId() >= minid && mob.getId() <= maxid) {
-                count++;
+        objectRLock.lock();
+        try {
+            for (MapObject obj : mapobjects.values()) {
+                if (obj instanceof Monster mob && mob.getId() >= minid && mob.getId() <= maxid) {
+                    count++;
+                }
             }
+        } finally {
+            objectRLock.unlock();
         }
         return count;
     }
@@ -4177,8 +4181,12 @@ public class MapleMap {
         int spawnPoints = monsterSpawn.size();
         int target = GameConfig.getServerBoolean("use_enable_full_respawn")
                 ? spawnPoints : (int) Math.ceil(getCurrentSpawnRate(numPlayers) * spawnPoints);
-        if (pyramidGaugeRules != null && mobCapacity >= 0) {
-            target = Math.min(target, mobCapacity);
+        if (pyramidGaugeRules != null) {
+            // The timed obstacles have no spawn point and cannot replenish the ACT gauge.
+            target += countMonster(MobId.PHARAOH_YETI, MobId.PHARAOH_YETI_DELAYED);
+            if (mobCapacity >= 0) {
+                target = Math.min(target, mobCapacity);
+            }
         }
         return target - spawnedMonstersOnMap.get();
     }

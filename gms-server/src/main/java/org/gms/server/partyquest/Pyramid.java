@@ -67,6 +67,7 @@ public class Pyramid extends PartyQuest {
 
     private final int firstMapId;
     private final PyramidMode mode;
+    private final PyramidYetis yetis = new PyramidYetis();
     private int kill, miss, cool, exp, skill;
     private byte rank, stage, buffcount;
     private int gauge;
@@ -86,6 +87,7 @@ public class Pyramid extends PartyQuest {
 
     private void tickStage(int mapId, int duration) {
         int destination = MapId.NONE;
+        boolean refill;
         synchronized (this) {
             if (stageTimer == null || mapId != firstMapId + stage * 100) {
                 return;
@@ -102,16 +104,18 @@ public class Pyramid extends PartyQuest {
             }
             if (destination != MapId.NONE) {
                 stopStageTimer();
-            } else if (!MapId.isPartyNettsPyramid(mapId) || stageSeconds % PARTY_RESPAWN_SECONDS != 0) {
-                return;
             }
+            refill = MapId.isPartyNettsPyramid(mapId) && stageSeconds % PARTY_RESPAWN_SECONDS == 0;
         }
 
         // Combat calls into the quest while holding a monster lock; map operations stay outside this monitor.
         if (destination != MapId.NONE) {
             warp(destination);
         } else {
-            getRoom(mapId).respawnPyramidWave(this);
+            yetis.tick(mapId);
+            if (refill) {
+                getRoom(mapId).respawnPyramidWave(this);
+            }
         }
     }
 
@@ -208,6 +212,7 @@ public class Pyramid extends PartyQuest {
         synchronized (this) {
             stopStageTimer();
         }
+        yetis.clear();
         for (Character chr : getParticipants()) {
             chr.changeMap(mapId, 0);
             if (!nextStageMap) {
@@ -215,12 +220,19 @@ public class Pyramid extends PartyQuest {
             }
         }
         if (nextStageMap) {
+            int stageIndex = stageOffset / 100;
             int leaveMap;
-            synchronized (this) {
-                leaveMap = pendingLeaveMap;
-                pendingLeaveMap = MapId.NONE;
+            // Serialize spawning with leave/clear, but never hold the gauge lock during map work.
+            synchronized (yetis) {
+                synchronized (this) {
+                    leaveMap = pendingLeaveMap;
+                    pendingLeaveMap = MapId.NONE;
+                    if (leaveMap == MapId.NONE) {
+                        startStage(mapId, stageIndex, rules);
+                    }
+                }
                 if (leaveMap == MapId.NONE) {
-                    startStage(mapId, stageOffset / 100, rules);
+                    yetis.start(room, stageIndex);
                 }
             }
             if (leaveMap != MapId.NONE) {
@@ -244,6 +256,7 @@ public class Pyramid extends PartyQuest {
     }
 
     private void warpOut(int mapId) {
+        yetis.clear();
         for (Character chr : getParticipants()) {
             chr.setPartyQuest(null);
             chr.changeMap(mapId, 0);
@@ -273,12 +286,16 @@ public class Pyramid extends PartyQuest {
         }
     }
 
-    public synchronized boolean useSkill() {
-        if (stageTimer == null || gauge == 0 || skill < 1) {
-            return false;
+    public boolean useSkill() {
+        int mapId;
+        synchronized (this) {
+            if (stageTimer == null || gauge == 0 || skill < 1) {
+                return false;
+            }
+            broadcastInfo("skill", --skill);
+            mapId = firstMapId + stage * 100;
         }
-
-        broadcastInfo("skill", --skill);
+        yetis.applyRage(mapId);
         return true;
     }
 
