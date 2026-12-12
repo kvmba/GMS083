@@ -17,6 +17,7 @@ import org.gms.util.PacketCreator;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
@@ -44,6 +45,21 @@ class CharacterBuffTest {
         when(context.getBean("logSource", MessageSource.class)).thenReturn(messages);
         when(context.getBean("exceptionSource", MessageSource.class)).thenReturn(messages);
         new ServerManager().setApplicationContext(context);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2022585, -1, 200", "2022586, -2, 300", "2022587, -3, 400", "2022588, -4, 500"})
+    void blessingPacketSendsAttackSpeedBeforeDamage(int itemId, int booster, int berserk) {
+        StatEffect effect = blessing(itemId);
+        var packet = PacketCreator.giveBuff(effect.getBuffSourceId(), effect.getDuration(), effect.getStatups());
+        var data = ByteBuffer.wrap(packet.getBytes()).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(SendOpcode.GIVE_BUFF.getValue(), data.getShort());
+        assertEquals(BuffStat.BERSERK.getValue(), data.getLong());
+        assertEquals(BuffStat.BOOSTER.getValue(), data.getLong());
+        assertEquals(booster, data.getShort());
+        assertEquals(-itemId, data.getInt());
+        assertEquals(effect.getDuration(), data.getInt());
+        assertEquals(berserk, data.getShort());
     }
 
     @ParameterizedTest

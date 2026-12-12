@@ -142,7 +142,7 @@ public class StatEffect {
     private boolean skill;
     private List<Pair<BuffStat, Integer>> statups;
     private Map<MonsterStatus, Integer> monsterStatus;
-    private int x, y, mobCount, moneyCon, cooldown, morphId = 0, ghost, fatigue, berserk, booster;
+    private int x, y, mobCount, moneyCon, cooldown, morphId = 0, ghost, fatigue;
     private double prop;
     private int itemCon, itemConNo;
     private int damage, attackCount, fixdamage;
@@ -322,12 +322,9 @@ public class StatEffect {
         if (ret.overTime && ret.getSummonMovementType() == null) {
             if (!skill) {
                 if (ItemId.isPyramidBuff(sourceid)) {
-                    ret.berserk = DataTool.getInt("berserk", source, 0);
-                    ret.booster = DataTool.getInt("booster", source, 0);
-
-                    addBuffStatPairToListIfNotZero(statups, BuffStat.BERSERK, ret.berserk);
-                    addBuffStatPairToListIfNotZero(statups, BuffStat.BOOSTER, ret.booster);
-
+                    // v83 decodes Booster before Berserk even though the Berserk mask is written first.
+                    addBuffStatPairToListIfNotZero(statups, BuffStat.BOOSTER, DataTool.getInt("booster", source, 0));
+                    addBuffStatPairToListIfNotZero(statups, BuffStat.BERSERK, DataTool.getInt("berserk", source, 0));
                 } else if (ItemId.isDojoBuff(sourceid) || isHpMpRecovery(sourceid)) {
                     ret.mhpR = (byte) DataTool.getInt("mhpR", source, 0);
                     ret.mhpRRate = (short) (DataTool.getInt("mhpRRate", source, 0) * 100);
