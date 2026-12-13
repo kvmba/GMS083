@@ -1,34 +1,26 @@
-var status = 0;
+const BotClient = Java.type("org.gms.client.BotClient");
+const HostHooks = Java.type("org.gms.extension.runtime.HostHooks");
 
 function start() {
-	status = -1;
-	action(1, 0, 0);
+    cm.sendYesNo("嘿，我是#b驾驶员 洪#k！飞往#b上海外滩#k的航班就要起飞了。单程票价是#r2000金币#k，回程时到#b上海城市广场#k找我就行。现在登机吗？");
 }
 
-function action(mode, type, selection) {
-	if (mode == -1) {
-		cm.dispose();
-	} else {
-		if (status >= 0 && mode == 0) {
-			cm.sendNext("美丽的上海外滩，难道你不想去看看吗！真遗憾。");
-			cm.dispose();
-			return;
-		}
-		if (mode == 1)
-			status++;
-		else
-			status--;
-		if (status == 0) {
-			cm.sendYesNo("嘿！我是#b#e驾驶员 洪#n#k，我负责驾驶飞往上海的飞机。\r\n经过长年的飞行，我的驾驶技术已经很了不得。\r\n有兴趣跟我一起前往美丽的#b#e上海外滩#k#n吗？\r\n只需要#r2000金币#k哦！");
-		} else if (status == 1) {
-			if (cm.getMeso() < 2000) {
-				cm.sendNext("你确定你有 #b2000 金币#k？ 如果没有，我可不能免费送你去。");
-				cm.dispose();
-			} else {
-				cm.gainMeso(-2000);
-				cm.warp(701000000);
-				cm.dispose();
-			}
-		}
-	}
+function action(mode) {
+    if (mode != 1 || cm.getMapId() != 102000000
+            || cm.getClient() instanceof BotClient || HostHooks.isArtificial(cm.getPlayer())) {
+        cm.dispose();
+        return;
+    }
+    if (cm.getMeso() < 2000) {
+        cm.sendOk("这趟航班的票价是#r2000金币#k。攒够了再来找我吧！");
+    } else {
+        cm.getPlayer().saveLocation("SHANGHAI_FLIGHT");
+        cm.warp(701000000);
+        if (cm.getMapId() == 701000000) {
+            cm.gainMeso(-2000);
+        } else {
+            cm.getPlayer().getSavedLocation("SHANGHAI_FLIGHT");
+        }
+    }
+    cm.dispose();
 }

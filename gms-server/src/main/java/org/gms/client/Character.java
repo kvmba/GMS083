@@ -1850,6 +1850,10 @@ public class Character extends AbstractCharacterObject {
         }
         map.removePlayer(this);
         if (client.getChannelServer().getPlayerStorage().getCharacterById(getId()) != null) {
+            // 返程资格只属于本次上海行程，乘机、导游或缩地石离境均失效。
+            if (MapId.isShanghai(map.getId()) && !MapId.isShanghai(to.getId())) {
+                clearSavedLocation(SavedLocationType.SHANGHAI_FLIGHT);
+            }
             map = to;
             setPosition(pos);
             map.addPlayer(this);
@@ -7728,7 +7732,8 @@ public class Character extends AbstractCharacterObject {
         int curMapid = getMapId();
 
         for (int i = 0; i < savedLocations.length; i++) {
-            if (savedLocations[i] == null) {
+            // 通用传送不能替玩家签发航班返程资格。
+            if (i != SavedLocationType.SHANGHAI_FLIGHT.ordinal() && savedLocations[i] == null) {
                 savedLocations[i] = new SavedLocation(curMapid, closest != null ? closest.getId() : 0);
             }
         }

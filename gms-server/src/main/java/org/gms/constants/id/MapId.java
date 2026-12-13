@@ -68,6 +68,10 @@ public class MapId {
         return mapId >= MAPLE_ISLAND_MIN && mapId <= MAPLE_ISLAND_MAX;
     }
 
+    public static boolean isShanghai(int mapId) {
+        return mapId / 1_000_000 == 701;
+    }
+
     // Travel
     // There are 10 of each of these travel maps in the files
     public static final int FROM_LITH_TO_RIEN = 200090060;

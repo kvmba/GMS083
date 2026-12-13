@@ -33,7 +33,8 @@ public enum SavedLocationType {
     HAPPYVILLE,
     MONSTER_CARNIVAL,
     DEVELOPER,
-    JAIL;
+    JAIL,
+    SHANGHAI_FLIGHT;
 
     public static SavedLocationType fromString(String Str) {
         return valueOf(Str);
