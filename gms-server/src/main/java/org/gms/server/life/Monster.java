@@ -2180,10 +2180,7 @@ public class Monster extends AbstractLoadedLife {
         }
     }
 
-    public void aggroRemovePuppet(Character player) {
-        MonsterAggroCoordinator mmac = map.getAggroCoordinator();
-        mmac.removePuppetAggro(player.getId());
-
+    public void refreshPuppetController() {
         aggroUpdatePuppetController(null);
 
         if (this.isControllerHasAggro()) {
