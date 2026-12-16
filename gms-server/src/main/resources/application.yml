@@ -65,8 +65,6 @@ gms:
     lan-host: ${GMS_LAN_HOST:127.0.0.1}
     # 本地ip
     localhost: ${GMS_LOCALHOST:127.0.0.1}
-    # 客户端登录端口
-    login-port: ${GMS_LOGIN_PORT:8484}
 
 # SoloMapling plugin SPI (beidou-runtime)
 solomapling:
