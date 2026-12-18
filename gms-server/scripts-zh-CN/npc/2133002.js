@@ -14,7 +14,7 @@ function action(mode, type, selection) {
         status--;
     }
     if (status == 0) {
-        cm.sendYesNo("你想要退出这个副本吗？你的队友可能也需要放弃，所以要考虑一下。");
+        cm.sendYesNo("中途离开可能会让队友也无法继续任务。确定要#r放弃任务#k，前往森林出口吗？");
     } else if (status == 1) {
         cm.removeAll(4001163);
         cm.removeAll(4001169);

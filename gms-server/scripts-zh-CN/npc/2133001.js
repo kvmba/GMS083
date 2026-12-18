@@ -7,6 +7,7 @@
 
 var status = 0;
 var mapid;
+var exitPrompt = "\r\n\r\n确定要#r放弃任务#k，前往森林出口吗？";
 
 function start() {
     mapid = cm.getPlayer().getMapId();
@@ -30,6 +31,12 @@ function action(mode, type, selection) {
         }
 
         if (status == 0) {
+            if (mapid == 930000700 || (mapid == 930000600 && cm.getEventInstance()?.isEventCleared())) {
+                cm.sendYesNo("毒雾终于散了！谢谢你们救了这片森林！如果捡到了#b#t4001164##k，记得把它丢进出口处的喷泉里。"
+                    + "\r\n\r\n要我现在送你去森林出口吗？");
+                return;
+            }
+
             var ellinStr = ellinMapMessage(mapid);
 
             if (mapid == 930000000) {
@@ -46,9 +53,9 @@ function action(mode, type, selection) {
             } else if (mapid == 930000400) {
                 if (cm.haveItem(4001169, 20)) {
                     if (cm.isEventLeader()) {
-                        cm.sendNext("哦，你带来了它们！我们现在可以继续了，我们要继续吗？");
+                        cm.sendNext("太好了，20 颗#b#t4001169##k都集齐了！我这就带大家去森林空地。");
                     } else {
-                        cm.sendOk("你已经带来了他们，但你不是队长！请让队长把弹珠给我……");
+                        cm.sendOk("你已经集齐了 20 颗#b#t4001169##k！请把它们交给队长，让队长来找我。");
                         cm.dispose();
 
                     }
@@ -65,24 +72,24 @@ function action(mode, type, selection) {
                             if (!cm.haveItem(2270004)) {
                                 if (cm.canHold(2270004, 10)) {
                                     cm.gainItem(2270004, 10);
-                                    cm.sendOk("拿10个#t2270004#。首先，#r削弱#o9300174#的力量，一旦它的生命值降低，使用我给你的物品来捕捉它们。");
+                                    cm.sendOk("给你 10 颗#b#t2270004##k。等#o9300175#的生命值#r低于 40%#k时，就用珠子捕捉它。用完了再来找我吧。");
                                     cm.dispose();
 
                                 } else {
-                                    cm.sendOk("在领取净化器之前，请确保你的使用物品栏有足够的空间！");
+                                    cm.sendOk("请先在背包的#b消耗栏#k里腾出空间，再来领取#t2270004#。");
                                     cm.dispose();
 
                                 }
                             } else {
-                                cm.sendYesNo(ellinStr + "\r\n\r\nIt may be you are #rwilling to quit#k? Please double-think it, maybe your partners are still trying this instance.");
+                                cm.sendYesNo(ellinStr + exitPrompt);
                             }
                         } else {
-                            cm.sendYesNo("你们已经捕捉到了所有的 #o9300174#。让队长把所有的 #b20 #t4001169##k 给我，然后我们继续。" + "\r\n\r\n也许你是 #rwilling to quit#k？请三思，也许你的队友还在努力尝试这个副本。");
+                            cm.sendYesNo("这里已经没有#o9300175#了。请把#b#t4001169##k交给队长，凑齐 20 颗后让队长来找我。" + exitPrompt);
                         }
                     }
                 }
             } else {
-                cm.sendYesNo(ellinStr + "\r\n\r\nIt may be you are #rwilling to quit#k? Please double-think it, maybe your partners are still trying this instance.");
+                cm.sendYesNo(ellinStr + exitPrompt);
             }
         } else if (status == 1) {
             if (mapid == 930000000) {
@@ -107,25 +114,28 @@ function action(mode, type, selection) {
 function ellinMapMessage(mapid) {
     switch (mapid) {
         case 930000000:
-            return "欢迎来到毒雾森林。进入入口继续。";
+            return "欢迎来到毒雾森林！准备好了，就和队友一起穿过下方的传送门吧。";
+
+        case 930000010:
+            return "这里是毒雾森林的入口。越往里走，毒雾就越浓，千万要小心。";
 
         case 930000100:
-            return " #b#o9300172##k 已经占领了这个地区。我们必须消灭所有这些被污染的怪物才能继续前进。";
+            return "前面的路被#b#o9300172##k堵住了。消灭这里所有的怪物，我们才能继续前进。";
 
         case 930000200:
-            return "一根大刺藤挡住了前面的路。为了消除这个障碍，我们必须找回#b#o9300173##k携带的毒素来阻止过度生长的刺藤。然而，天然状态下的毒素无法直接处理，因为它浓度太高了。请利用那边的#b泉水#k将其稀释。";
+            return "荆棘挡住了去路！把#b#o9300173##k引到#b泉水#k上方再消灭，让它身上的#t4001161#落进水里。"
+                + "\r\n捡起#b#t4001162##k，丢在荆棘下。这样做 4 次，就能清除荆棘。";
 
         case 930000300:
-            return "太好了，你找到我了。我们现在可以继续深入森林。";
+            return "你终于找到我了！快跟我来，我带大家走出迷宫。";
 
         case 930000400:
-            return "#b#o9300175##k接管了这个地区。然而它们不是普通的怪物，它们重生得很快，#r普通武器和魔法对它完全无效#k。我们必须用#b#t2270004##k净化所有这些被污染的怪物！让你的组长从我这里拿20个怪物毒珠。";
+            return "这些#b#o9300175##k只是中了毒，千万别打死它们！先削弱它们，等生命值#r低于 40%#k时，再用#b#t2270004##k捕捉。"
+                + "\r\n每救下一只，就能得到一颗#b#t4001169##k。凑齐 20 颗后，请队长把珠子交给我。";
 
         case 930000600:
-            return "森林所有问题的根源！把得到的魔法石放在祭坛上，做好准备！";
-
-        case 930000700:
-            return "就是这里，你们做到了！非常感谢你们净化了森林！！";
+            return "毒雾就是从这座祭坛冒出来的！把#b#t4001163##k放在祭坛上，准备迎战石头人！"
+                + "\r\n如果石头人掉落了#b#t4001164##k，记得捡起来。战斗结束后，队长可以通过右边的传送门带大家离开。";
 
     }
 }

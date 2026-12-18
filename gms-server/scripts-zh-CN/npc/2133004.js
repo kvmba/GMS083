@@ -16,10 +16,13 @@ function action(mode, type, selection) {
         }
 
         if (status == 0) {
-            if (!cm.haveItem(4001163) || !cm.isEventLeader()) {
-                cm.sendYesNo("让你的队长在这里给我看魔法紫石。\r\n\r\n或者你想要#r离开这片森林#k吗？现在离开意味着抛弃你的伙伴，记住这一点。");
+            if (!cm.haveItem(4001163)) {
+                cm.sendYesNo("上面的箱子里藏着一块#b#t4001163##k。把它带来给我看看，我就带大家去祭坛。"
+                    + "\r\n\r\n确定要#r放弃任务#k，前往森林出口吗？");
+            } else if (!cm.isEventLeader()) {
+                cm.sendYesNo("你找到了#b#t4001163##k！要我带大家去祭坛吗？");
             } else {
-                cm.sendNext("太好了，你有了紫色魔法石。我会带你们去通往石头祭坛的路。跟我来吧。");
+                cm.sendNext("太好了，你找到了#b#t4001163##k！跟我来，我带大家去祭坛。");
             }
         } else if (status == 1) {
             if (!cm.haveItem(4001163)) {

@@ -50,7 +50,7 @@ function action(mode, type, selection) {
         if (status == 0) {
             em = cm.getEventManager("EllinPQ");
             if (em == null) {
-                cm.sendOk("艾琳组队任务遇到了一个错误。");
+                cm.sendOk("暂时无法进入毒雾森林，请稍后再试。");
                 cm.dispose();
                 return;
             } else if (cm.isUsingOldPqNpcStyle()) {
@@ -58,36 +58,45 @@ function action(mode, type, selection) {
                 return;
             }
 
-            cm.sendSimple("#e#b<组队任务：毒雾森林>\r\n#k#n" + em.getProperty("party") + "\r\n\r\n你想要组建或加入一个队伍来解决#b毒雾森林#k的谜题吗？让你的#b队伍领袖#k和我交谈或者自己组建一个队伍。#b\r\n#L0#我想参加组队任务。\r\n#L1#我想" + (cm.getPlayer().isRecvPartySearchInviteEnabled() ? "禁用" : "启用") + "组队搜索。\r\n#L2#我想了解更多细节。\r\n#L3#我想要领取奖励。");
+            cm.sendSimple("#e#b<组队任务：毒雾森林>#k#n" + em.getProperty("party")
+                + "\r\n\r\n毒雾正在森林里蔓延。你愿意和伙伴们一起帮我净化森林吗？准备好后，请#b队长#k来找我。"
+                + "\r\n#b#L0#进入毒雾森林#l"
+                + "\r\n#L1#" + (cm.getPlayer().isRecvPartySearchInviteEnabled() ? "关闭" : "开启") + "组队搜索邀请#l"
+                + "\r\n#L2#了解任务详情#l"
+                + "\r\n#L3#兑换奖励#l#k");
         } else if (status == 1) {
             if (selection == 0) {
                 if (cm.getParty() == null) {
-                    cm.sendOk("只有当你加入一个队伍时，才能参加派对任务。");
+                    cm.sendOk("请先创建或加入一支队伍，再由队长来找我。");
                     cm.dispose();
                 } else if (!cm.isLeader()) {
-                    cm.sendOk("你的队长必须与我交谈才能开始这个组队任务。");
+                    cm.sendOk("请让队长来找我，我会送你们进入毒雾森林。");
                     cm.dispose();
                 } else {
                     var eli = em.getEligibleParty(cm.getParty());
                     if (eli.size() > 0) {
                         if (!em.startInstance(cm.getParty(), cm.getPlayer().getMap(), 1)) {
-                            cm.sendOk("另一个队伍已经进入了该频道的#r组队任务#k。请尝试其他频道，或者等待当前队伍完成。");
+                            cm.sendOk("这个频道已经有队伍进入毒雾森林了。请稍等一会儿，或换个频道再试。");
                         }
                     } else {
-                        cm.sendOk("你目前无法开始这个组队任务，因为你的队伍可能不符合人数要求，有些队员可能不符合尝试条件，或者他们不在这张地图上。如果你找不到队员，可以尝试使用组队搜索功能。");
+                        cm.sendOk("请让参加任务的队员都到这里集合，再确认人数、等级和职业是否符合要求。" + em.getProperty("party")
+                            + "\r\n\r\n人手不够的话，可以试试#b组队搜索#k。");
                     }
 
                     cm.dispose();
                 }
             } else if (selection == 1) {
                 var psState = cm.getPlayer().toggleRecvPartySearchInvite();
-                cm.sendOk("你的组队搜索状态现在是：#b" + (psState ? "启用" : "禁用") + "#k。想要改变状态时随时找我谈谈。");
+                cm.sendOk("已#b" + (psState ? "开启" : "关闭") + "#k组队搜索邀请。想更改设置时，随时来找我吧。");
                 cm.dispose();
             } else if (selection == 2) {
-                cm.sendOk("#e#b<组队任务：毒雾森林>#k#n\r\n在这个组队任务中，你的任务是逐步穿越森林，对抗路上的所有坏家伙，解决你遇到的许多谜题，并团结一致，充分发挥团队合作的优势，以克服时间限制和强大的生物。击败最终BOSS后，你的团队有机会获得一个大理石，#b当它被喷泉在出口地图上掉落时#k，将会确保团队获得额外的奖励。祝你好运。");
+                cm.sendOk("#e#b<组队任务：毒雾森林>#k#n\r\n请大家合力清除荆棘，穿过迷宫，救出中毒的森林矮人。记得在时限内赶到祭坛，打败石头人！"
+                    + "\r\n\r\n如果捡到了#b#t4001164##k，等队友都到了森林出口，再把它丢进#b喷泉#k。这样大家都能获得额外经验，离开时还能领到一块#b#t4001198##k。");
                 cm.dispose();
             } else {
-                cm.sendSimple("那么，你想要获得什么奖品？\r\n#b#L0##t1032060#\r\n#L1##t1032061#");
+                cm.sendSimple("带来 10 块#b#t4001198##k，就能兑换一副耳环，也可以升级已有的耳环。"
+                    + "\r\n#b#L0#兑换#t1032060##l"
+                    + "\r\n#L1#将#t1032060#升级为#t1032061##l#k");
             }
         } else if (status == 2) {
             if (selection == 0) {
@@ -96,7 +105,7 @@ function action(mode, type, selection) {
                     cm.gainItem(4001198, -10);
                     cm.dispose();
                 } else {
-                    cm.sendOk("你要么已经有了 #t1032060#，要么没有 10 个 #t4001198#。");
+                    cm.sendOk("兑换#b#t1032060##k需要 10 块#b#t4001198##k。已经有这副耳环的话，就不能重复兑换了。");
                     cm.dispose();
                 }
             } else if (selection == 1) {
@@ -106,7 +115,7 @@ function action(mode, type, selection) {
                     cm.gainItem(4001198, -10);
                     cm.dispose();
                 } else {
-                    cm.sendOk("你要么还没有 #t1032060#，要么没有 10 个 #t4001198#。");
+                    cm.sendOk("请带上#b#t1032060##k和 10 块#b#t4001198##k来升级。已经有#b#t1032061##k的话，就不能重复升级了。");
                     cm.dispose();
                 }
             }
