@@ -30,6 +30,46 @@ function start() {
     action(1, 0, 0);
 }
 
+function bindDiary() {
+    const InventoryType = Java.type('org.gms.client.inventory.InventoryType');
+    const etc = cm.getPlayer().getInventory(InventoryType.ETC);
+    const diaryId = 4161014;
+    const pages = Array(10).fill(null);
+    etc.lockInventory();
+    try {
+        let hasRoom = !etc.isFull();
+        for (const item of etc) {
+            const id = item.getItemId();
+            if (id === diaryId) return false;
+            const index = id - 4001064;
+            if (index < 0 || index >= pages.length) continue;
+            // 同一页分成多叠时优先消耗单张，满背包也能腾出一格。
+            const single = item.getQuantity() === 1;
+            if (single || !pages[index]) pages[index] = item;
+            if (single) hasRoom = true;
+        }
+        if (!hasRoom || pages.includes(null)) return false;
+
+        const Item = Java.type('org.gms.client.inventory.Item');
+        const InventoryOperationBatch = Java.type('org.gms.util.InventoryOperationBatch');
+        const diary = new Item(diaryId, 0, 1);
+        const changes = new InventoryOperationBatch(cm.getClient(), true);
+        try {
+            for (const page of pages) {
+                etc.removeItem(page.getPosition());
+                changes.add(page.getQuantity() === 0 ? 3 : 1, page);
+            }
+            etc.addItem(diary);
+            changes.add(0, diary);
+            return true;
+        } finally {
+            changes.close();
+        }
+    } finally {
+        etc.unlockInventory();
+    }
+}
+
 function action(mode, type, selection) {
     if (mode < 1) {
         cm.dispose();
@@ -53,7 +93,8 @@ function action(mode, type, selection) {
 
         } else if (cm.getPlayer().getMapId() == 920011300) {
             if (status == 0) {
-                cm.sendNext("谢谢你不仅修复了雕像，还救出了我，让我脱离困境。愿女神的祝福与你同在，直到最后……作为感激之情，请接受这份纪念品，以表彰你的勇敢。");
+                var diary = bindDiary() ? "我已将你收集的十张散页装订成了#b#t4161014##k。\r\n" : "";
+                cm.sendNext(diary + "谢谢你不仅修复了雕像，还救出了我，让我脱离困境。愿女神的祝福与你同在，直到最后……作为感激之情，请接受这份纪念品，以表彰你的勇敢。");
             } else if (status == 1) {
                 if (cm.getEventInstance().giveEventReward(cm.getPlayer())) {
                     cm.warp(200080101, 0);
