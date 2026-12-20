@@ -56,9 +56,10 @@ function action(mode, type, selection) {
             }
         } else {
             if (status == 0) {
-                em = cm.getEventManager("MagatiaPQ_A");
-                if (em == null) {
-                    cm.sendOk("玛加提亚组队任务（阿尔卡德诺）遇到了一个错误。");
+                var eventName = "MagatiaPQ_A";
+                em = cm.getEventManager(eventName);
+                if (em == null || em.getName() != eventName) {
+                    cm.sendOk("本频道暂未开放玛加提亚组队任务（阿尔卡德诺）。");
                     cm.dispose();
                     return;
                 } else if (cm.isUsingOldPqNpcStyle()) {
@@ -69,24 +70,20 @@ function action(mode, type, selection) {
                 cm.sendSimple("#e#b<组队任务：罗密欧与朱丽叶>\r\n#k#n" + em.getProperty("party") + "\r\n\r\n我的心爱的罗密欧被绑架了！虽然他是泽努米斯特的人，但我不能坐视不理，看着他因为这场愚蠢的冲突而受苦。我需要你和你的同事们帮助我救他！拜托，帮帮我们！！请让你的#b队伍领袖#k和我交谈。#b\r\n#L0#我想参加这个组队任务。\r\n#L1#我想" + (cm.getPlayer().isRecvPartySearchInviteEnabled() ? "关闭" : "开启") + "组队搜索。\r\n#L2#我想了解更多细节。");
             } else if (status == 1) {
                 if (selection == 0) {
-                    if (cm.getParty() == null) {
-                        cm.sendOk("只有当你加入一个队伍时，你才能参加派对任务。");
-                        cm.dispose();
+                    var party = cm.getParty();
+                    if (party == null) {
+                        cm.sendOk("请先创建或加入队伍，再由队长来申请入场。");
                     } else if (!cm.isLeader()) {
                         cm.sendOk("你的队长必须与我交谈才能开始这个组队任务。");
-                        cm.dispose();
                     } else {
-                        var eli = em.getEligibleParty(cm.getParty());
-                        if (eli.size() > 0) {
-                            if (!em.startInstance(cm.getParty(), cm.getPlayer().getMap(), 1)) {
-                                cm.sendOk("另一个队伍已经进入了该频道的#r组队任务#k。请尝试其他频道，或者等待当前队伍完成。");
-                            }
-                        } else {
-                            cm.sendOk("你目前无法开始这个组队任务，因为你的队伍可能不符合人数要求，有些队员可能不符合参与条件，或者他们不在这张地图上。如果你找不到队员，可以尝试使用组队搜索功能。");
+                        var reason = em.getIv().invokeFunction("prepareParty", party);
+                        if (reason) {
+                            cm.sendOk(reason);
+                        } else if (!em.startInstance(party, cm.getPlayer().getMap(), 1)) {
+                            cm.sendOk("另一个队伍已经进入了该频道的#r组队任务#k。请尝试其他频道，或者等待当前队伍完成。");
                         }
-
-                        cm.dispose();
                     }
+                    cm.dispose();
                 } else if (selection == 1) {
                     var psState = cm.getPlayer().toggleRecvPartySearchInvite();
                     cm.sendOk("你的组队搜索状态现在是：#b" + (psState ? "enabled" : "disabled") + "#k。想要改变状态时随时找我。");

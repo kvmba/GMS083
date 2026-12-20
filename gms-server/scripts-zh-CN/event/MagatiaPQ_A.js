@@ -92,29 +92,49 @@ function setEventRewards(eim) {
     eim.setEventClearStageExp(expStages);
 }
 
-function getEligibleParty(party) {      //selects, from the given party, the team that is allowed to attempt this event
-    var eligible = [];
+// EventManager 的通用接口只传入在线成员。入口 NPC 还需要说明谁已离线。
+function getEligibleParty(members) {
+    return Java.to(checkParty(members).eligible, Java.type('org.gms.net.server.world.PartyCharacter[]'));
+}
+
+function prepareParty(party) {
+    var result = checkParty(party.getMembers());
+    party.setEligibleMembers(result.eligible);
+    return result.reason;
+}
+
+function checkParty(members) {
+    var ArrayList = Java.type('java.util.ArrayList');
+    var eligible = new ArrayList();
     var hasLeader = false;
-
-    if (party.size() > 0) {
-        var partyList = party.toArray();
-
-        for (var i = 0; i < party.size(); i++) {
-            var ch = partyList[i];
-
-            if (ch.getMapId() == recruitMap && ch.getLevel() >= minLevel && ch.getLevel() <= maxLevel) {
-                if (ch.isLeader()) {
-                    hasLeader = true;
-                }
-                eligible.push(ch);
-            }
+    var details = "";
+    for (var ch of members) {
+        if (!ch.isOnline()) {
+            details += "\r\n" + ch.getName() + "：已离线";
+            continue;
+        }
+        var here = ch.getMapId() == recruitMap;
+        var level = ch.getLevel();
+        var inRange = level >= minLevel && level <= maxLevel;
+        if (here && inRange) {
+            eligible.add(ch);
+            hasLeader = hasLeader || ch.isLeader();
+        } else {
+            details += "\r\n" + ch.getName() + "：";
+            if (!here) details += "不在此地图";
+            if (!inRange) details += (here ? "" : "，") + level + " 级（需 " + minLevel + "～" + maxLevel + " 级）";
         }
     }
 
-    if (!(hasLeader && eligible.length >= minPlayers && eligible.length <= maxPlayers)) {
-        eligible = [];
+    var count = eligible.size();
+    if (hasLeader && count >= minPlayers && count <= maxPlayers) {
+        return {eligible: eligible, reason: null};
     }
-    return Java.to(eligible, Java.type('org.gms.net.server.world.PartyCharacter[]'));
+    eligible.clear();
+    var required = minPlayers == maxPlayers ? minPlayers : minPlayers + "～" + maxPlayers;
+    var reason = "需要 #b" + required + " 人#k，当前符合条件的有 #r" + count + " 人#k。"
+            + (hasLeader ? "" : "\r\n#r队长本人必须符合入场条件。#k") + details;
+    return {eligible: eligible, reason: reason};
 }
 
 function setup(level, lobbyid) {

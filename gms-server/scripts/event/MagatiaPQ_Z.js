@@ -86,29 +86,49 @@ function setEventRewards(eim) {
     eim.setEventClearStageExp(expStages);
 }
 
-function getEligibleParty(party) {      //selects, from the given party, the team that is allowed to attempt this event
-    var eligible = [];
+// EventManager passes only online members. The entrance NPC also needs to explain who is offline.
+function getEligibleParty(members) {
+    return Java.to(checkParty(members).eligible, Java.type('org.gms.net.server.world.PartyCharacter[]'));
+}
+
+function prepareParty(party) {
+    var result = checkParty(party.getMembers());
+    party.setEligibleMembers(result.eligible);
+    return result.reason;
+}
+
+function checkParty(members) {
+    var ArrayList = Java.type('java.util.ArrayList');
+    var eligible = new ArrayList();
     var hasLeader = false;
-
-    if (party.size() > 0) {
-        var partyList = party.toArray();
-
-        for (var i = 0; i < party.size(); i++) {
-            var ch = partyList[i];
-
-            if (ch.getMapId() == recruitMap && ch.getLevel() >= minLevel && ch.getLevel() <= maxLevel) {
-                if (ch.isLeader()) {
-                    hasLeader = true;
-                }
-                eligible.push(ch);
-            }
+    var details = "";
+    for (var ch of members) {
+        if (!ch.isOnline()) {
+            details += "\r\n" + ch.getName() + ": offline";
+            continue;
+        }
+        var here = ch.getMapId() == recruitMap;
+        var level = ch.getLevel();
+        var inRange = level >= minLevel && level <= maxLevel;
+        if (here && inRange) {
+            eligible.add(ch);
+            hasLeader = hasLeader || ch.isLeader();
+        } else {
+            details += "\r\n" + ch.getName() + ": ";
+            if (!here) details += "not on this map";
+            if (!inRange) details += (here ? "" : ", ") + "level " + level + " (required: " + minLevel + "-" + maxLevel + ")";
         }
     }
 
-    if (!(hasLeader && eligible.length >= minPlayers && eligible.length <= maxPlayers)) {
-        eligible = [];
+    var count = eligible.size();
+    if (hasLeader && count >= minPlayers && count <= maxPlayers) {
+        return {eligible: eligible, reason: null};
     }
-    return Java.to(eligible, Java.type('org.gms.net.server.world.PartyCharacter[]'));
+    eligible.clear();
+    var required = minPlayers == maxPlayers ? minPlayers : minPlayers + "-" + maxPlayers;
+    var reason = "Players required: #b" + required + "#k. Eligible now: #r" + count + "#k."
+            + (hasLeader ? "" : "\r\n#rThe party leader must qualify to enter.#k") + details;
+    return {eligible: eligible, reason: reason};
 }
 
 function setup(level, lobbyid) {
