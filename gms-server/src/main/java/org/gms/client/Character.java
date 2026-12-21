@@ -3285,6 +3285,23 @@ public class Character extends AbstractCharacterObject {
         return nextMeso <= Integer.MAX_VALUE;
     }
 
+    /** 个人商店同时变更双方钱包；商品和成交记录完成后由商店统一回包。 */
+    public boolean payPlayerShop(Character seller, int price, int proceeds) {
+        Character first = id < seller.id ? this : seller;
+        Character second = first == this ? seller : this;
+        first.petLock.lock();
+        second.petLock.lock();
+        try {
+            if (meso.get() < price || !seller.canHoldMeso(proceeds)) return false;
+            meso.addAndGet(-price);
+            seller.meso.addAndGet(proceeds);
+            return true;
+        } finally {
+            second.petLock.unlock();
+            first.petLock.unlock();
+        }
+    }
+
     public void gainMeso(int gain) {
         gainMeso(gain, true, false, true);
     }
@@ -8463,13 +8480,28 @@ public class Character extends AbstractCharacterObject {
         merchantmeso = balance;
     }
 
+    /** 持有角色锁，且尚未取得背包锁、钱包锁或数据库连接。 */
+    public void prepareMerchantSave() throws SQLException {
+        var session = client.getCharacterSaveSession();
+        if (session == null || session.characterId() != id) {
+            throw new SQLException("Missing merchant save session for " + id);
+        }
+        // 尚未保存的仓库转移也要先落库，避免同一物品同时出现在仓库和货架。
+        if (CharacterSaveService.getInstance().canWriteDirectly(session)
+                && storageChangeVersion.get() == savedStorageVersion.get()) return;
+        if (!saveCharToDB(true)) throw new SQLException("Failed to drain character saves for " + id);
+    }
+
     /** 提交时再次核对钱包余额。调用方完成货架和背包变更后再发包，避免断线中断发货。 */
     public boolean settleMerchantMeso(int change, MerchantStorage storage) throws SQLException {
         petLock.lock();
         try {
             long next = (long) meso.get() + change;
             if (next < 0 || next > Integer.MAX_VALUE) return false;
-            if (storage != null) storage.commit();
+            if (storage != null) {
+                storage.saveWallet(id, (int) next);
+                storage.commit();
+            }
             meso.set((int) next);
             return true;
         } finally {
@@ -8478,13 +8510,14 @@ public class Character extends AbstractCharacterObject {
     }
 
     public synchronized boolean withdrawMerchantMesos() {
-        try (var storage = new MerchantStorage()) {
+        try (var storage = MerchantStorage.forCharacter(this)) {
             int balance = storage.netBalance(id);
             petLock.lock();
             try {
                 int amount = Math.clamp(balance, -meso.get(), Integer.MAX_VALUE - meso.get());
                 if (amount == 0 && balance > 0) return true;
                 storage.setBalance(id, balance - amount);
+                storage.saveWallet(id, meso.get() + amount);
                 storage.commit();
                 merchantmeso = balance - amount;
                 gainMeso(amount, false);

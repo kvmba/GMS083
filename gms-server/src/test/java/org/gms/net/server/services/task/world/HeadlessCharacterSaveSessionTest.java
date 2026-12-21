@@ -27,6 +27,23 @@ class HeadlessCharacterSaveSessionTest {
     }
 
     @Test
+    void directWritesWaitForThePreviousSessionAndPendingSnapshots() {
+        var tasks = new java.util.ArrayDeque<Runnable>();
+        var saves = new CharacterSaveService(tasks::add, (task, delay) -> {}, () -> 1, () -> 1);
+        var old = saves.openSession(10, 20, 100, 1);
+        assertTrue(saves.canWriteDirectly(old));
+        saves.submit(old, true, true, () -> SaveResult.SAVED, () -> {});
+        var next = saves.openMigrationSession(old, 10, 20, 101, 2);
+        assertFalse(saves.canWriteDirectly(old));
+        assertFalse(saves.canWriteDirectly(next));
+        saves.submit(next, false, false, () -> SaveResult.SAVED, () -> {});
+        tasks.remove().run();
+        assertFalse(saves.canWriteDirectly(next));
+        tasks.remove().run();
+        assertTrue(saves.canWriteDirectly(next));
+    }
+
+    @Test
     void failedLogoutKeepsTheSessionForAFreshSave() {
         CharacterSaveService saves = new CharacterSaveService(Runnable::run, (task, delay) -> {}, () -> 1, () -> 1);
         var session = saves.openSession(10, 20, 100, -1, true);

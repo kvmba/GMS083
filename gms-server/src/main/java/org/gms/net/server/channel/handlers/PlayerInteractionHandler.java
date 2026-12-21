@@ -625,7 +625,7 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                 short bundles = p.readShort();
                 Item ivItem = chr.getInventory(ivType).getItem(slot);
 
-                if (ivItem == null || ivItem.isUntradeable()) {
+                if (ivItem == null || ivItem.getInventoryType() != ivType || ivItem.isUntradeable()) {
                     c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
                     c.sendPacket(PacketCreator.enableActions());
                     return;
@@ -668,27 +668,36 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                     return;
                 }
 
-                Inventory inv = chr.getInventory(ivType);
-                inv.lockInventory();
-                try {
-                    // 持锁后再复制，确保飞镖和子弹上架、移除的是同一整组。
-                    if (inv.getItem(slot) != ivItem || ivItem.getQuantity() < bundles * perBundle) {
-                        c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
+                synchronized (chr) {
+                    Inventory inv = chr.getInventory(ivType);
+                    try {
+                        if (!personal) chr.prepareMerchantSave();
+                        inv.lockInventory();
+                        try {
+                            if (inv.getItem(slot) != ivItem || ivItem.getQuantity() < bundles * perBundle) {
+                                c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
+                                c.sendPacket(PacketCreator.enableActions());
+                                return;
+                            }
+                            Item sellItem = ivItem.copy();
+                            if (!rechargeable) sellItem.setQuantity(perBundle);
+                            PlayerShopItem listing = new PlayerShopItem(sellItem, bundles, price);
+                            boolean added = personal ? !shop.isOpen() && shop.addItem(listing)
+                                    : merchant.listItem(chr, ivItem, listing);
+                            if (!added) {
+                                c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message11")));
+                                c.sendPacket(PacketCreator.enableActions());
+                                return;
+                            }
+                            InventoryManipulator.removeFromSlot(c, ivType, slot, (short) (bundles * sellItem.getQuantity()), true);
+                        } finally {
+                            inv.unlockInventory();
+                        }
+                    } catch (SQLException e) {
+                        log.error("Failed to list merchant item for {}", chr.getId(), e);
                         c.sendPacket(PacketCreator.enableActions());
                         return;
                     }
-                    Item sellItem = ivItem.copy();
-                    if (!rechargeable) sellItem.setQuantity(perBundle);
-                    PlayerShopItem listing = new PlayerShopItem(sellItem, bundles, price);
-                    boolean added = personal ? !shop.isOpen() && shop.addItem(listing) : merchant.addItem(listing);
-                    if (!added) {
-                        c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message11")));
-                        c.sendPacket(PacketCreator.enableActions());
-                        return;
-                    }
-                    InventoryManipulator.removeFromSlot(c, ivType, slot, (short) (bundles * sellItem.getQuantity()), true);
-                } finally {
-                    inv.unlockInventory();
                 }
 
                 if (personal) {
@@ -787,9 +796,7 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                 PlayerShop shop = chr.getPlayerShop();
                 HiredMerchant merchant = chr.getHiredMerchant();
                 if (shop != null && shop.isVisitor(chr)) {
-                    if (shop.buy(c, itemid, quantity)) {
-                        shop.broadcast(PacketCreator.getPlayerShopItemUpdate(shop));
-                    }
+                    shop.buy(c, itemid, quantity);
                 } else if (merchant != null && !merchant.isOwner(chr)) {
                     merchant.buy(c, itemid, quantity);
                 }

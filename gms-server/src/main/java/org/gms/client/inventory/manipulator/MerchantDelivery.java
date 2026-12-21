@@ -5,10 +5,12 @@ import org.gms.client.Client;
 import org.gms.client.inventory.Inventory;
 import org.gms.client.inventory.InventoryType;
 import org.gms.client.inventory.Item;
+import org.gms.client.inventory.MerchantStorage;
 import org.gms.constants.inventory.ItemConstants;
 import org.gms.server.ItemInformationProvider;
 import org.gms.util.InventoryOperationBatch;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -29,6 +31,11 @@ public final class MerchantDelivery implements AutoCloseable {
     }
 
     public boolean prepare(List<Item> items) {
+        return prepare(items, null);
+    }
+
+    /** 弗雷德里克允许把历史寄存中当前不能持有的唯一物品留到下次领取。 */
+    public boolean prepare(List<Item> items, List<Item> deferred) {
         EnumSet<InventoryType> types = EnumSet.noneOf(InventoryType.class);
         for (Item item : items) types.add(item.getInventoryType());
         // 多个背包始终按同一顺序加锁，直到最后一个变更包入队。
@@ -45,9 +52,22 @@ public final class MerchantDelivery implements AutoCloseable {
                 int id = item.getItemId();
                 short quantity = item.getQuantity();
                 if (ii.isPickupRestricted(id)) {
-                    if (quantity > 1 || chr.haveItemWithId(id, true)) return false;
-                    for (int i = first; i < additions.size(); i++) {
-                        if (additions.get(i).getItemId() == id) return false;
+                    boolean duplicate = chr.haveItemWithId(id, true);
+                    for (int i = first; !duplicate && i < additions.size(); i++) {
+                        duplicate = additions.get(i).getItemId() == id;
+                    }
+                    if (duplicate || quantity > 1) {
+                        if (deferred == null) return false;
+                        if (duplicate) {
+                            deferred.add(item);
+                            continue;
+                        }
+                        Item remainder = item.copy();
+                        remainder.setGiftFrom(item.getGiftFrom());
+                        remainder.setQuantity((short) (quantity - 1));
+                        deferred.add(remainder);
+                        quantity = 1;
+                        item.setQuantity(quantity);
                     }
                 }
                 if (inv.isEquipInventory() || ItemConstants.isRechargeable(id) || item.getPetId() != -1) {
@@ -81,6 +101,11 @@ public final class MerchantDelivery implements AutoCloseable {
                     quantity -= part.getQuantity();
                 }
             }
+            short slot = 1;
+            for (int i = first; i < additions.size(); i++) {
+                while (inv.getItem(slot) != null) slot++;
+                additions.get(i).setPosition(slot++);
+            }
         }
         return true;
     }
@@ -90,10 +115,18 @@ public final class MerchantDelivery implements AutoCloseable {
                 && stack.getExpiration() == item.getExpiration();
     }
 
+    public boolean isEmpty() {
+        return stacks.isEmpty() && additions.isEmpty();
+    }
+
+    public void persist(MerchantStorage storage) throws SQLException {
+        if (!isEmpty()) storage.saveInventory(chr, locked, stacks, additions);
+    }
+
     public void deliver() {
         for (var entry : stacks.entrySet()) entry.getKey().setQuantity(entry.getValue());
         for (Item item : additions) {
-            chr.getInventory(item.getInventoryType()).addItem(item);
+            chr.getInventory(item.getInventoryType()).addItemFromDB(item);
             if (InventoryManipulator.isSandboxItem(item)) chr.setHasSandboxItem();
         }
         try (var batch = new InventoryOperationBatch(client, true)) {

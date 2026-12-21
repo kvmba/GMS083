@@ -191,25 +191,23 @@ public class FredrickProcessor {
 
     private static byte retrieve(Client client, Character chr) throws SQLException {
         int owner = chr.getId();
-        try (var storage = new MerchantStorage(); var delivery = new MerchantDelivery(client)) {
+        try (var storage = MerchantStorage.forCharacter(chr); var delivery = new MerchantDelivery(client)) {
             int balance = storage.netBalance(owner);
             var stored = storage.loadItems(owner);
             List<Item> items = new ArrayList<>(stored.size());
             for (var entry : stored) items.add(entry.getLeft());
-            if (!delivery.prepare(items)) {
-                List<Integer> ids = new ArrayList<>(items.size());
-                for (Item item : items) ids.add(item.getItemId());
-                return (byte) (chr.canHoldUniques(ids) ? 0x22 : 0x20);
-            }
-            storage.clearItems(owner);
-            storage.setBalance(owner, 0);
-            storage.clearLog(owner);
+            List<Item> deferred = new ArrayList<>();
+            if (!delivery.prepare(items, deferred)) return 0x22;
+            if (delivery.isEmpty() && !deferred.isEmpty() && balance == 0) return 0x20;
+            storage.finishClaim(owner, deferred);
+            delivery.persist(storage);
             if (!chr.settleMerchantMeso(balance, storage)) {
                 return (byte) (balance > 0 ? 0x1F : 0x21);
             }
             chr.syncMerchantMeso(0);
             delivery.deliver();
             if (balance != 0) chr.updateSingleStat(Stat.MESO, chr.getMeso());
+            if (!deferred.isEmpty()) chr.message("限持一件的物品仍在寄存中，请处理背包中的同种物品后再领取。");
             return 0x1E;
         }
     }

@@ -1,5 +1,6 @@
 package org.gms.client.inventory;
 
+import org.gms.client.Character;
 import org.gms.client.processor.npc.FredrickProcessor;
 import org.gms.util.DatabaseConnection;
 import org.gms.util.Pair;
@@ -10,8 +11,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 
 /** 雇佣商店的库存、收益和寄存时间共用一次提交。 */
 public final class MerchantStorage implements AutoCloseable {
@@ -26,6 +30,54 @@ public final class MerchantStorage implements AutoCloseable {
         } catch (SQLException e) {
             con.close();
             throw e;
+        }
+    }
+
+    public static MerchantStorage forCharacter(Character chr) throws SQLException {
+        chr.prepareMerchantSave();
+        return new MerchantStorage();
+    }
+
+    public void saveWallet(int id, int mesos) throws SQLException {
+        try (PreparedStatement ps = con.prepareStatement("UPDATE characters SET meso = ? WHERE id = ?")) {
+            ps.setInt(1, mesos);
+            ps.setInt(2, id);
+            ps.executeUpdate();
+        }
+    }
+
+    /** 背包槽位可能自上次存档起已移动。按受影响的栏位写入提交后的状态，保留货架和其他栏位。 */
+    public void saveInventory(Character chr, List<Inventory> locked, Map<Item, Short> quantities,
+                              List<Item> additions) throws SQLException {
+        var tabs = EnumSet.noneOf(InventoryType.class);
+        var items = new ArrayList<Pair<Item, InventoryType>>();
+        for (Inventory inv : locked) {
+            InventoryType type = inv.getType();
+            tabs.add(type);
+            for (Item current : inv.inventory.values()) {
+                Short next = quantities.get(current);
+                if (next == null) {
+                    items.add(new Pair<>(current, type));
+                } else if (next > 0) {
+                    Item copy = current.copy();
+                    copy.setQuantity(next);
+                    copy.setGiftFrom(current.getGiftFrom());
+                    items.add(new Pair<>(copy, type));
+                }
+            }
+        }
+        for (Item item : additions) items.add(new Pair<>(item, item.getInventoryType()));
+        // 上架刚脱下的装备时，不能留下旧的穿戴记录。
+        Inventory equipped = tabs.contains(InventoryType.EQUIP) ? chr.getInventory(InventoryType.EQUIPPED) : null;
+        if (equipped != null) equipped.lockInventory();
+        try {
+            if (equipped != null) {
+                tabs.add(InventoryType.EQUIPPED);
+                for (Item item : equipped.inventory.values()) items.add(new Pair<>(item, InventoryType.EQUIPPED));
+            }
+            ItemFactory.INVENTORY.saveItems(items, chr.getId(), con, tabs);
+        } finally {
+            if (equipped != null) equipped.unlockInventory();
         }
     }
 
@@ -59,6 +111,12 @@ public final class MerchantStorage implements AutoCloseable {
     }
 
     public long list(int owner, Item item, short bundles) throws SQLException {
+        long key = insert(owner, item, bundles);
+        touch(owner);
+        return key;
+    }
+
+    private long insert(int owner, Item item, short bundles) throws SQLException {
         long key = ItemFactory.insertMerchantItem(con, owner, item);
         try (PreparedStatement ps = con.prepareStatement(
                 "INSERT INTO inventorymerchant (inventoryitemid, characterid, bundles) VALUES (?, ?, ?)")) {
@@ -67,8 +125,18 @@ public final class MerchantStorage implements AutoCloseable {
             ps.setInt(3, bundles);
             ps.executeUpdate();
         }
-        touch(owner);
         return key;
+    }
+
+    /** 兼容历史重复的唯一物品；留存部分沿用原寄存时间。 */
+    public void finishClaim(int owner, List<Item> deferred) throws SQLException {
+        clearItems(owner);
+        setBalance(owner, 0);
+        if (deferred.isEmpty()) {
+            clearLog(owner);
+        } else {
+            for (Item item : deferred) insert(owner, item, (short) 1);
+        }
     }
 
     public void reduce(int owner, long key, short before, short after, boolean equip) throws SQLException {
@@ -106,17 +174,19 @@ public final class MerchantStorage implements AutoCloseable {
         }
     }
 
-    public int credit(int owner, int proceeds) throws SQLException {
+    public OptionalInt credit(int owner, int proceeds) throws SQLException {
         int balance;
         try (PreparedStatement ps = con.prepareStatement("SELECT MerchantMesos FROM characters WHERE id = ? FOR UPDATE")) {
             ps.setInt(1, owner);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) throw new SQLException("Missing merchant owner " + owner);
-                balance = (int) Math.min((long) rs.getInt(1) + proceeds, Integer.MAX_VALUE);
+                int current = rs.getInt(1);
+                if (current > Integer.MAX_VALUE - proceeds) return OptionalInt.empty();
+                balance = current + proceeds;
             }
         }
         setBalance(owner, balance);
-        return balance;
+        return OptionalInt.of(balance);
     }
 
     public void setBalance(int owner, int balance) throws SQLException {

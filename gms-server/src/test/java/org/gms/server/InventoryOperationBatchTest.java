@@ -26,8 +26,10 @@ import org.gms.net.packet.InPacket;
 import org.gms.net.packet.Packet;
 import org.gms.net.server.PlayerStorage;
 import org.gms.net.server.Server;
+import org.gms.net.server.channel.Channel;
 import org.gms.net.server.channel.handlers.InventoryMergeHandler;
 import org.gms.net.server.channel.handlers.PlayerInteractionHandler;
+import org.gms.net.server.services.task.world.CharacterSaveService;
 import org.gms.net.server.world.World;
 import org.gms.property.ServiceProperty;
 import org.gms.provider.Data;
@@ -62,6 +64,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.OptionalInt;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -106,6 +109,7 @@ class InventoryOperationBatchTest {
     void setUp() {
         character = mock(Character.class);
         client = mock(Client.class);
+        when(client.getCharacterSaveSession()).thenReturn(CharacterSaveService.getInstance().openSession(80008, 8, 1, 1));
         when(client.getPlayer()).thenReturn(character);
         doAnswer(invocation -> {
             sent.add(invocation.getArgument(0));
@@ -200,8 +204,12 @@ class InventoryOperationBatchTest {
             PlayerShopItem listing = merchant.getItems().getFirst();
             assertEquals(1, listing.getBundles());
             assertEquals(500, listing.getItem().getQuantity());
-            verify(stores.constructed().getFirst()).list(9, listing.getItem(), (short) 1);
-            verify(stores.constructed().getFirst()).commit();
+            var storage = stores.constructed().getFirst();
+            var order = inOrder(storage);
+            order.verify(storage).saveInventory(eq(character), eq(List.of(inventory)),
+                    argThat(q -> q.size() == 1 && q.containsValue((short) 0)), eq(List.of()));
+            order.verify(storage).list(9, listing.getItem(), (short) 1);
+            order.verify(storage).commit();
         }
         assertNull(inventory.getItem((short) 1));
         assertOperation(inventoryPacket(0, true, 1), 3, USE, 1);
@@ -246,14 +254,18 @@ class InventoryOperationBatchTest {
         try (var servers = mockStatic(Server.class);
              var catalog = mockStatic(ItemInformationProvider.class);
              var stores = mockConstruction(MerchantStorage.class, (storage, context) ->
-                     when(storage.credit(9, 100)).thenReturn(100))) {
+                     when(storage.credit(9, 100)).thenReturn(OptionalInt.of(100)))) {
             servers.when(Server::getInstance).thenReturn(server);
             catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
-            assertTrue(merchant.addItem(listing));
+            assertTrue(merchant.listItem(character, item(POTION, 1, 6), listing));
             assertTrue(merchant.setOpen(true));
             assertSame(disconnected, assertThrows(RejectedExecutionException.class,
                     () -> merchant.buy(client, 0, (short) 1)));
-            verify(stores.constructed().getLast()).commit();
+            MerchantStorage storage = stores.constructed().getLast();
+            var order = inOrder(storage);
+            order.verify(storage).saveInventory(eq(buyer), anyList(), anyMap(), anyList());
+            order.verify(storage).saveWallet(8, 200);
+            order.verify(storage).commit();
         }
         assertEquals(200, buyer.getMeso());
         assertEquals(2, buyer.getInventory(InventoryType.USE).countById(POTION));
@@ -281,7 +293,11 @@ class InventoryOperationBatchTest {
             catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
             assertSame(disconnected, assertThrows(RejectedExecutionException.class,
                     () -> new FredrickProcessor(null).fredrickRetrieveItems(client)));
-            verify(stores.constructed().getFirst()).commit();
+            var order = inOrder(stores.constructed().getFirst());
+            order.verify(stores.constructed().getFirst()).finishClaim(8, List.of());
+            order.verify(stores.constructed().getFirst()).saveInventory(eq(owner), anyList(), anyMap(), anyList());
+            order.verify(stores.constructed().getFirst()).saveWallet(8, 100);
+            order.verify(stores.constructed().getFirst()).commit();
         }
         assertEquals(100, owner.getMeso());
         assertEquals(0, owner.getMerchantMeso());
@@ -309,7 +325,7 @@ class InventoryOperationBatchTest {
                  doThrow(new SQLException("stale stock")).when(storage).reduce(9, key, (short) 3, (short) 2, false);
              })) {
             catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
-            assertTrue(merchant.addItem(listing));
+            assertTrue(merchant.listItem(character, item(POTION, 1, 6), listing));
             assertTrue(merchant.setOpen(true));
             merchant.buy(client, 0, (short) 1);
             verify(stores.constructed().getFirst()).commit();
@@ -324,6 +340,249 @@ class InventoryOperationBatchTest {
         assertTrue(merchant.getSold().isEmpty());
         assertEquals(1, sent.size());
         assertArrayEquals(PacketCreator.enableActions().getBytes(), sent.getFirst().getBytes());
+    }
+
+    @Test
+    void rejectedPlayerShopPacketCannotGiveAwayThePurchase() {
+        Character buyer = new Character();
+        buyer.setId(8);
+        buyer.setClient(client);
+        buyer.setMeso(300);
+        when(client.getPlayer()).thenReturn(buyer);
+        Character seller = new Character();
+        seller.setId(9);
+        PlayerShop shop = spy(new PlayerShop(seller, "", 5_140_000));
+        doReturn(true).when(shop).isVisitor(buyer);
+        var listing = new PlayerShopItem(item(POTION, 1, 2), (short) 3, 100);
+        assertTrue(shop.addItem(listing));
+        shop.setOpen(true);
+        doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
+        try (var catalog = mockStatic(ItemInformationProvider.class)) {
+            catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
+            assertThrows(RejectedExecutionException.class, () -> shop.buy(client, 0, (short) 1));
+        }
+        assertEquals(200, buyer.getMeso());
+        assertEquals(100, seller.getMeso());
+        assertEquals(2, listing.getBundles());
+        assertEquals(1, shop.getSold().size());
+        assertEquals(2, buyer.getInventory(InventoryType.USE).countById(POTION));
+    }
+
+    @Test
+    void rejectedPlayerShopOwnerPacketCannotCreditTheSameBotSaleTwice() {
+        var seller = new Character();
+        seller.setId(8);
+        seller.setClient(client);
+        var bot = new Character();
+        bot.setId(9);
+        var shop = new PlayerShop(seller, "", 5_140_000);
+        var listing = new PlayerShopItem(item(POTION, 1, 2), (short) 2, 100);
+        assertTrue(shop.addItem(listing));
+        shop.setOpen(true);
+        doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
+        assertFalse(shop.botBuy(bot, listing, 0, (short) -1));
+        assertThrows(RejectedExecutionException.class, () -> shop.botBuy(bot, listing, 0, (short) 1));
+        assertEquals(100, seller.getMeso());
+        assertEquals(1, listing.getBundles());
+        assertEquals(1, shop.getSold().size());
+        assertEquals(0, bot.getMeso());
+        assertEquals(0, bot.getInventory(InventoryType.USE).countById(POTION));
+    }
+
+    @Test
+    void duplicateUniqueCannotBeListedAndLegacyCopiesStayInStorage() throws SQLException {
+        int unique = 4_000_422;
+        when(items.isPickupRestricted(unique)).thenReturn(true);
+        when(items.getSlotMax(client, unique)).thenReturn((short) 1);
+        when(client.tryacquireClient()).thenReturn(true);
+        when(client.getWorldServer()).thenReturn(mock(World.class));
+        Character owner = new Character();
+        owner.setClient(client);
+        owner.setId(8);
+        when(client.getPlayer()).thenReturn(owner);
+        HiredMerchant merchant = new HiredMerchant(owner, "", 5_030_000);
+        Item first = item(unique, 1, 1);
+        Item second = item(unique, 2, 1);
+        try (var catalog = mockStatic(ItemInformationProvider.class);
+             var stores = mockConstruction(MerchantStorage.class, (storage, context) -> {
+                 when(storage.netBalance(8)).thenReturn(100);
+                 when(storage.loadItems(8)).thenReturn(List.of(new Pair<>(first, InventoryType.ETC),
+                         new Pair<>(second, InventoryType.ETC), new Pair<>(item(POTION, 1, 1), InventoryType.USE)));
+             })) {
+            catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
+            assertTrue(merchant.listItem(owner, first, new PlayerShopItem(first.copy(), (short) 1, 1)));
+            assertFalse(merchant.listItem(owner, second, new PlayerShopItem(second.copy(), (short) 1, 1)));
+            assertEquals(1, stores.constructed().size());
+            new FredrickProcessor(null).fredrickRetrieveItems(client);
+            verify(stores.constructed().getLast()).finishClaim(8, List.of(second));
+        }
+        assertEquals(1, owner.getInventory(InventoryType.ETC).countById(unique));
+        assertEquals(1, owner.getInventory(InventoryType.USE).countById(POTION));
+        assertEquals(100, owner.getMeso());
+    }
+
+    @Test
+    void rejectedClosePacketStillUnregistersTheMerchant() throws SQLException {
+        var server = mock(Server.class, RETURNS_DEEP_STUBS);
+        var world = server.getWorld(0);
+        when(character.getId()).thenReturn(9);
+        when(character.getPosition()).thenReturn(new Point());
+        when(character.getClient()).thenReturn(client);
+        when(character.getMap()).thenReturn(mock(MapleMap.class));
+        doReturn(mock(Channel.class)).when(client).getChannelServer();
+        var merchant = new HiredMerchant(character, "", 5_030_000);
+        when(character.getHiredMerchant()).thenReturn(merchant);
+        try (var servers = mockStatic(Server.class); var catalog = mockStatic(ItemInformationProvider.class);
+             var stores = mockConstruction(MerchantStorage.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
+            assertTrue(merchant.listItem(character, item(POTION, 1, 2),
+                    new PlayerShopItem(item(POTION, 1, 2), (short) 1, 100)));
+            doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
+            assertThrows(RejectedExecutionException.class, () -> merchant.closeOwnerMerchant(character));
+            verify(stores.constructed().getLast()).commit();
+        }
+        verify(character).setHasMerchant(false);
+        verify(world).unregisterHiredMerchant(merchant);
+        assertEquals(2, inventory.countById(POTION));
+        assertTrue(merchant.getItems().isEmpty());
+    }
+
+    @Test
+    void forceCloseStillNotifiesOtherVisitorsAndTheMapAfterARejectedPacket() {
+        var server = mock(Server.class, RETURNS_DEEP_STUBS);
+        var world = server.getWorld(0);
+        when(character.getId()).thenReturn(9);
+        when(character.getPosition()).thenReturn(new Point());
+        when(character.getClient()).thenReturn(client);
+        when(character.getMap()).thenReturn(mock(MapleMap.class));
+        var merchant = new HiredMerchant(character, "", 5_030_000);
+        when(world.isHiredMerchantRegistered(merchant)).thenReturn(true);
+        when(world.getPlayerStorage().getCharacterById(9)).thenReturn(character);
+        var first = new Character();
+        var second = new Character();
+        first.setClient(client);
+        first.setName("first");
+        second.setClient(mock(Client.class));
+        second.setName("second");
+        first.setHiredMerchant(merchant);
+        second.setHiredMerchant(merchant);
+        try (var servers = mockStatic(Server.class); var stores = mockConstruction(MerchantStorage.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            assertTrue(merchant.setOpen(true));
+            assertTrue(merchant.addVisitor(first));
+            assertTrue(merchant.addVisitor(second));
+            clearInvocations(second.getClient(), character.getMap());
+            doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
+            merchant.forceClose();
+            merchant.forceClose();
+            assertEquals(1, stores.constructed().size());
+        }
+        assertNull(first.getHiredMerchant());
+        assertNull(second.getHiredMerchant());
+        verify(second.getClient()).sendPacket(any(Packet.class));
+        verify(character.getMap()).broadcastMessage(any(Packet.class));
+        verify(character).setHasMerchant(false);
+        verify(world).unregisterHiredMerchant(merchant);
+        assertFalse(merchant.isOpen());
+    }
+
+    @Test
+    void personalShopCloseStillNotifiesOtherVisitorsAndTheMapAfterARejectedPacket() throws ReflectiveOperationException {
+        var owner = new Character();
+        owner.setName("owner");
+        owner.setClient(mock(Client.class));
+        var map = new MapleMap(910000001, 0, 1, 910000000, 1);
+        owner.setMap(map);
+        var shop = new PlayerShop(owner, "", 5_140_000);
+        owner.setPlayerShop(shop);
+        shop.setOpen(true);
+        var first = new Character();
+        first.setId(10);
+        first.setName("first");
+        first.setClient(client);
+        when(client.getPlayer()).thenReturn(first);
+        var second = new Character();
+        second.setId(11);
+        second.setName("second");
+        second.setClient(mock(Client.class));
+        when(second.getClient().getPlayer()).thenReturn(second);
+        assertTrue(shop.visitShop(first));
+        assertTrue(shop.visitShop(second));
+        // 只注入广播接收者，跳过与商店无关的进图流程。
+        var players = MapleMap.class.getDeclaredField("networkPlayers");
+        players.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var recipients = (java.util.Set<Character>) players.get(map);
+        recipients.add(first);
+        recipients.add(second);
+        clearInvocations(second.getClient());
+        doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
+        shop.closeShop();
+        assertNull(owner.getPlayerShop());
+        assertNull(first.getPlayerShop());
+        assertNull(second.getPlayerShop());
+        var packets = ArgumentCaptor.forClass(Packet.class);
+        verify(second.getClient(), times(2)).sendPacket(packets.capture());
+        assertArrayEquals(PacketCreator.getPlayerShopRemoveVisitor(2, PacketCreator.PLAYER_SHOP_LEAVE_HOST_OUT).getBytes(),
+                packets.getAllValues().getFirst().getBytes());
+        assertArrayEquals(PacketCreator.removePlayerShopBox(shop).getBytes(), packets.getValue().getBytes());
+    }
+
+    @Test
+    void botBroadcastReadsTheShelfAfterAnInterveningPlayerPurchase() {
+        when(character.getPosition()).thenReturn(new Point());
+        when(character.getClient()).thenReturn(mock(Client.class));
+        when(character.getMap()).thenReturn(mock(MapleMap.class));
+        var shop = spy(new HiredMerchant(character, "", 5_030_000));
+        shop.setOwnerId(90_000);
+        var listing = new PlayerShopItem(item(POTION, 1, 2), (short) 2, 100);
+        assertTrue(shop.addItem(listing));
+        assertTrue(shop.setOpen(true));
+        var buyer = new Character();
+        buyer.setClient(client);
+        buyer.setName("buyer");
+        buyer.setMeso(500);
+        buyer.setHiredMerchant(shop);
+        when(client.getPlayer()).thenReturn(buyer);
+        assertTrue(shop.addVisitor(buyer));
+        sent.clear();
+        doAnswer(call -> {
+            shop.buy(client, 0, (short) 1);
+            return call.callRealMethod();
+        }).when(shop).broadcastStock(character);
+        try (var catalog = mockStatic(ItemInformationProvider.class)) {
+            catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
+            shop.botBuy(character, listing, (short) 1);
+            byte[] soldOut = PacketCreator.updateHiredMerchant(shop, buyer).getBytes();
+            assertArrayEquals(soldOut, sent.get(sent.size() - 2).getBytes());
+            assertArrayEquals(soldOut, sent.getLast().getBytes());
+        }
+        assertEquals(0, listing.getBundles());
+        assertEquals(400, buyer.getMeso());
+    }
+
+    @Test
+    void cappedProceedsCancelTheWholeSale() throws SQLException {
+        when(character.getId()).thenReturn(9);
+        when(character.getClient()).thenReturn(client);
+        when(character.getPosition()).thenReturn(new Point());
+        var shop = new HiredMerchant(character, "", 5_030_000);
+        var listing = new PlayerShopItem(item(POTION, 1, 2), (short) 2, 100);
+        try (var catalog = mockStatic(ItemInformationProvider.class);
+             var stores = mockConstruction(MerchantStorage.class, (storage, context) ->
+                     when(storage.credit(9, 100)).thenReturn(OptionalInt.empty()))) {
+            catalog.when(ItemInformationProvider::getInstance).thenReturn(items);
+            assertTrue(shop.listItem(character, item(POTION, 1, 4), listing));
+            assertTrue(shop.setOpen(true));
+            shop.botBuy(new Character(), listing, (short) 1);
+            var sale = stores.constructed().getLast();
+            verify(sale).credit(9, 100);
+            verify(sale, never()).commit();
+            verify(sale).close();
+        }
+        assertEquals(2, listing.getBundles());
+        assertTrue(shop.getSold().isEmpty());
     }
 
     @Test

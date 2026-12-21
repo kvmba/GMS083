@@ -30,8 +30,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Map;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -239,6 +240,11 @@ public enum ItemFactory {
     }
 
     public void saveItems(List<Pair<Item, InventoryType>> items, int id, Connection con) throws SQLException {
+        saveItems(items, id, con, null);
+    }
+
+    void saveItems(List<Pair<Item, InventoryType>> items, int id, Connection con,
+                   EnumSet<InventoryType> tabs) throws SQLException {
         Lock lock = locks[id % lockCount];
         lock.lock();
         try {
@@ -252,6 +258,11 @@ public enum ItemFactory {
                 StringBuilder query = new StringBuilder();
                 query.append("DELETE `inventoryitems`, `inventoryequipment` FROM `inventoryitems` LEFT JOIN `inventoryequipment` USING(`inventoryitemid`) WHERE `type` = ? AND `");
                 query.append(account ? "accountid" : "characterid").append("` = ?");
+                if (tabs != null) {
+                    query.append(" AND inventorytype IN (");
+                    for (InventoryType tab : tabs) query.append(tab.getType()).append(',');
+                    query.setCharAt(query.length() - 1, ')');
+                }
 
                 try (PreparedStatement ps = con.prepareStatement(query.toString())) {
                     ps.setInt(1, value);

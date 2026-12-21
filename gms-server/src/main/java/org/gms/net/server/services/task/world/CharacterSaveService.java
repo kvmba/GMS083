@@ -187,6 +187,15 @@ public class CharacterSaveService extends BaseService {
         }
     }
 
+    /** 调用方在角色锁内检查并完成直写，期间不能再捕获新快照。迁移前的旧会话也必须已排空。 */
+    public boolean canWriteDirectly(Session session) {
+        synchronized (monitor) {
+            Lane lane = accounts.get(session.accountId);
+            return lane != null && lane.owner == session && !session.closing && !session.closed
+                    && !lane.running && lane.pending.isEmpty();
+        }
+    }
+
     /** 仅撤销读档失败、从未提交过任何保存请求的预约，不能释放真实玩家的待存档。 */
     public boolean abandonLoad(Session session) {
         synchronized (monitor) {

@@ -23,7 +23,7 @@ package org.gms.server.maps;
 
 import org.gms.client.Character;
 import org.gms.client.Client;
-import org.gms.client.inventory.InventoryType;
+import org.gms.client.Stat;
 import org.gms.client.inventory.Item;
 import org.gms.client.inventory.manipulator.KarmaManipulator;
 import org.gms.client.inventory.manipulator.MerchantDelivery;
@@ -214,14 +214,6 @@ public class PlayerShop extends AbstractMapObject {
         }
     }
 
-    private static boolean deliverPurchase(Client c, Item item) {
-        try (var delivery = new MerchantDelivery(c)) {
-            if (!delivery.prepare(List.of(item))) return false;
-            delivery.deliver();
-            return true;
-        }
-    }
-
     public void takeItemBack(int slot, Character chr) {
         synchronized (items) {
             PlayerShopItem shopItem = items.get(slot);
@@ -242,91 +234,86 @@ public class PlayerShop extends AbstractMapObject {
         }
     }
 
-    /**
-     * no warnings for now o.o
-     *
-     * @param c
-     * @param item
-     * @param quantity
-     */
     public boolean buy(Client c, int item, short quantity) {
-        synchronized (items) {
-            if (isVisitor(c.getPlayer())) {
-                if (quantity < 1 || item < 0 || item >= items.size()) {
-                    c.sendPacket(PacketCreator.enableActions());
+        boolean purchased = sell(c.getPlayer(), item, quantity, null);
+        if (!purchased) c.sendPacket(PacketCreator.enableActions());
+        return purchased;
+    }
+
+    /** 机器人按选中时的商品身份成交，只结算店主，不向临时角色发货或扣款。 */
+    public boolean botBuy(Character bot, PlayerShopItem shopItem, int itemPosition, short quantity) {
+        return sell(bot, itemPosition, quantity, shopItem);
+    }
+
+    private boolean sell(Character buyer, int slot, short quantity, PlayerShopItem expected) {
+        boolean bot = expected != null;
+        // 进店/离店广播先持有访客锁、再读取货架，成交也遵循同一顺序。
+        visitorLock.lock();
+        try {
+            if (!bot && !isVisitor(buyer)) return false;
+            synchronized (items) {
+                if (!isOpen() || quantity <= 0 || slot < 0 || slot >= items.size()) return false;
+                PlayerShopItem listing = items.get(slot);
+                if ((bot && listing != expected) || !listing.isExist() || listing.getBundles() < quantity) return false;
+                if (listing.getItem().getQuantity() * quantity > Short.MAX_VALUE) {
+                    if (!bot) buyer.dropMessage(1, "单次购买数量过大，请分多次购买。");
                     return false;
                 }
+                return settlePurchase(buyer, listing, slot, quantity, bot);
+            }
+        } finally {
+            visitorLock.unlock();
+        }
+    }
 
-                PlayerShopItem pItem = items.get(item);
-                if (!pItem.isExist() || pItem.getBundles() < quantity) {
-                    c.sendPacket(PacketCreator.enableActions());
-                    return false;
-                }
-
-                if ((long) pItem.getItem().getQuantity() * quantity > Short.MAX_VALUE) {
-                    c.getPlayer().dropMessage(1, "单次购买数量过大，请分多次购买。");
-                    c.sendPacket(PacketCreator.enableActions());
-                    return false;
-                }
-
-                Item newItem = pItem.copyBundles(quantity);
-                if (newItem.getInventoryType().equals(InventoryType.EQUIP) && newItem.getQuantity() > 1) {
-                    c.sendPacket(PacketCreator.enableActions());
-                    return false;
-                }
-
-                KarmaManipulator.toggleKarmaFlagToUntradeable(newItem);
-
-                visitorLock.lock();
-                try {
-                    int price = (int) Math.min((float) pItem.getPrice() * quantity, Integer.MAX_VALUE);
-
-                    if (c.getPlayer().getMeso() >= price) {
-                        if (!owner.canHoldMeso(price)) {    // thanks Rohenn for noticing owner hold check misplaced
-                            c.getPlayer().dropMessage(1, "交易失败，因为店主无法持有更多金币。");
-                            c.sendPacket(PacketCreator.enableActions());
-                            return false;
-                        }
-
-                        if (deliverPurchase(c, newItem)) {
-                            c.getPlayer().gainMeso(-price, false);
-                            price -= Trade.getFee(price);  // thanks BHB for pointing out trade fees not applying here
-                            owner.gainMeso(price, true);
-
-                            SoldItem soldItem = new SoldItem(c.getPlayer().getName(), pItem.getItem().getItemId(), quantity, price);
-                            owner.sendPacket(PacketCreator.getPlayerShopOwnerUpdate(soldItem, item));
-
-                            synchronized (sold) {
-                                sold.add(soldItem);
-                            }
-
-                            pItem.setBundles((short) (pItem.getBundles() - quantity));
-                            if (pItem.getBundles() < 1) {
-                                pItem.setDoesExist(false);
-                                if (++boughtnumber == items.size()) {
-                                    owner.setPlayerShop(null);
-                                    this.setOpen(false);
-                                    this.closeShop();
-                                    owner.dropMessage(1, "你的商品已售罄，因此商店已关闭。");
-                                }
-                            }
-                        } else {
-                            c.getPlayer().dropMessage(1, "你的背包已满。请在购买此物品前空出一个位置。");
-                            c.sendPacket(PacketCreator.enableActions());
-                            return false;
-                        }
-                    } else {
-                        c.getPlayer().dropMessage(1, "你没有足够的金币来购买此物品。");
-                        c.sendPacket(PacketCreator.enableActions());
+    private boolean settlePurchase(Character buyer, PlayerShopItem listing, int slot, short quantity, boolean bot) {
+        long total = (long) listing.getPrice() * quantity;
+        if (total <= 0 || total > (bot ? Integer.MAX_VALUE : buyer.getMeso())) {
+            if (!bot) buyer.dropMessage(1, "你没有足够的金币来购买此物品。");
+            return false;
+        }
+        int proceeds = (int) total - Trade.getFee(total);
+        synchronized (buyer) {
+            try (var delivery = bot ? null : new MerchantDelivery(buyer.getClient())) {
+                if (!bot) {
+                    Item purchase = listing.copyBundles(quantity);
+                    KarmaManipulator.toggleKarmaFlagToUntradeable(purchase);
+                    if (!delivery.prepare(List.of(purchase))) {
+                        buyer.dropMessage(1, "你的背包已满。请在购买此物品前空出一个位置。");
                         return false;
                     }
-
-                    return true;
-                } finally {
-                    visitorLock.unlock();
                 }
-            } else {
-                return false;
+                if (!buyer.payPlayerShop(owner, bot ? 0 : (int) total, proceeds)) {
+                    if (!bot) buyer.dropMessage(1, "交易失败，请检查双方的金币余额。");
+                    return false;
+                }
+                SoldItem sale = new SoldItem(buyer.getName(), listing.getItem().getItemId(), quantity, proceeds);
+                synchronized (sold) {
+                    sold.add(sale);
+                }
+                listing.setBundles((short) (listing.getBundles() - quantity));
+                listing.setDoesExist(listing.getBundles() > 0);
+                boolean soldOut = !listing.isExist() && ++boughtnumber == items.size();
+                try {
+                    if (!bot) {
+                        delivery.deliver();
+                        buyer.updateSingleStat(Stat.MESO, buyer.getMeso());
+                    }
+                    if (!HostHooks.isArtificial(owner)) {
+                        owner.updateSingleStat(Stat.MESO, owner.getMeso());
+                        owner.sendPacket(PacketCreator.getShowMesoGain(proceeds, false));
+                        owner.sendPacket(PacketCreator.getPlayerShopOwnerUpdate(sale, slot));
+                    }
+                    if (!soldOut) broadcastStock();
+                } finally {
+                    if (soldOut) {
+                        setOpen(false);
+                        if (!HostHooks.isArtificial(owner)) owner.getWorldServer().unregisterPlayerShop(this);
+                        closeShop();
+                        if (!bot) owner.dropMessage(1, "你的商品已售罄，因此商店已关闭。");
+                    }
+                }
+                return true;
             }
         }
     }
@@ -372,33 +359,34 @@ public class PlayerShop extends AbstractMapObject {
     }
 
     public void removeVisitors() {
-        List<Character> visitorList = new ArrayList<>(3);
-
         visitorLock.lock();
         try {
-            try {
-                for (int i = 0; i < 3; i++) {
-                    if (visitors[i] != null) {
-                        // Each guest must be told its OWN seat left: the client (CPersonalShopDlg::OnLeave)
-                        // closes the window only when the packet's seat equals its own position, and reads
-                        // the next byte as the notice reason. A hardcoded seat would leave guests on other
-                        // seats unstuck (and can disconnect one whose seat has no avatar).
-                        visitors[i].sendPacket(PacketCreator.getPlayerShopRemoveVisitor(i + 1, PacketCreator.PLAYER_SHOP_LEAVE_HOST_OUT));
-                        visitorList.add(visitors[i]);
-                    }
+            Character[] leaving = visitors.clone();
+            for (int i = 0; i < leaving.length; i++) {
+                if (leaving[i] == null) continue;
+                visitors[i] = null;
+                leaving[i].setPlayerShop(null);
+                leaving[i].setSlot(-1);
+            }
+            forceRemoveVisitor(owner);
+            // 客户端只接受自身座位的离店通知，先完成所有解绑再发包。
+            for (int i = 0; i < leaving.length; i++) {
+                if (leaving[i] != null) {
+                    MapleMap.sendBroadcastPacket(leaving[i],
+                            PacketCreator.getPlayerShopRemoveVisitor(i + 1, PacketCreator.PLAYER_SHOP_LEAVE_HOST_OUT));
                 }
-            } catch (Exception e) {
-                e.printStackTrace();
             }
         } finally {
             visitorLock.unlock();
         }
+    }
 
-        for (Character mc : visitorList) {
-            forceRemoveVisitor(mc);
-        }
-        if (owner != null) {
-            forceRemoveVisitor(owner);
+    public void broadcastStock() {
+        visitorLock.lock();
+        try {
+            if (isOpen()) broadcast(PacketCreator.getPlayerShopItemUpdate(this));
+        } finally {
+            visitorLock.unlock();
         }
     }
 
@@ -553,63 +541,6 @@ public class PlayerShop extends AbstractMapObject {
 
     public boolean isBanned(String name) {
         return bannedList.contains(name);
-    }
-
-    /**
-     * Bot-side purchase. Consumes the shop's stock and credits the owner,
-     * mirroring the accounting half of {@code buy(Client, int, short)}.
-     *
-     * <p>Deliberately NOT mirrored: charging the buyer and delivering the item.
-     * A template-cloned bot is an in-memory clone of the fmbot row that is
-     * never persisted, so a delivered item would vanish on the next restart and
-     * any mesos charged would be silently destroyed. This is the upstream
-     * design (BeiDou-Server PR #846) - see HiredMerchant.botBuy.
-     *
-     * <p>Quantity semantics: {@code quantity} is a number of bundles, so the
-     * sale record reports {@code quantity} (bundles taken) exactly as upstream
-     * does. For rechargeable items (throwing stars, bullets) one bundle is the
-     * whole group - e.g. one entry of 500 stars is taken as one bundle.
-     *
-     * @return true if the purchase was recorded
-     */
-    public boolean botBuy(Character bot, PlayerShopItem shopItem, int itemPosition, short quantity) {
-        synchronized (items) {
-            if (!shopItem.isExist() || shopItem.getBundles() < quantity) {
-                return false;
-            }
-
-            visitorLock.lock();
-            try {
-                int price = (int) Math.min((float) shopItem.getPrice() * quantity, Integer.MAX_VALUE);
-                if (!owner.canHoldMeso(price)) {
-                    return false;
-                }
-
-                price -= Trade.getFee(price);
-                owner.gainMeso(price, true);
-
-                SoldItem soldItem = new SoldItem(bot.getName(), shopItem.getItem().getItemId(), quantity, price);
-                if (!HostHooks.isArtificial(owner)) {
-                    owner.sendPacket(PacketCreator.getPlayerShopOwnerUpdate(soldItem, itemPosition));
-                }
-                synchronized (sold) {
-                    sold.add(soldItem);
-                }
-
-                shopItem.setBundles((short) (shopItem.getBundles() - quantity));
-                if (shopItem.getBundles() < 1) {
-                    shopItem.setDoesExist(false);
-                    if (++boughtnumber == items.size()) {
-                        owner.setPlayerShop(null);
-                        setOpen(false);
-                        closeShop();
-                    }
-                }
-                return true;
-            } finally {
-                visitorLock.unlock();
-            }
-        }
     }
 
     public synchronized boolean visitShop(Character chr) {

@@ -3291,11 +3291,20 @@ public class MapleMap {
             for (Character chr : networkPlayers) {
                 if (broadcastClient(chr) != null && chr != source && !HostHooks.isArtificial(chr)
                         && (rangeSq == Double.POSITIVE_INFINITY || rangedFrom.distanceSq(chr.getPosition()) <= rangeSq)) {
-                    chr.sendPacket(packet);
+                    sendBroadcastPacket(chr, packet);
                 }
             }
         } finally {
             chrRLock.unlock();
+        }
+    }
+
+    /** 某个连接拒绝入队时，仍需通知其他访客和地图上的玩家。 */
+    static void sendBroadcastPacket(Character recipient, Packet packet) {
+        try {
+            recipient.sendPacket(packet);
+        } catch (RejectedExecutionException e) {
+            log.warn("Broadcast rejected for character {}", recipient.getId(), e);
         }
     }
 
