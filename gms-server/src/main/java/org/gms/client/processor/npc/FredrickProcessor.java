@@ -25,16 +25,14 @@ package org.gms.client.processor.npc;
 
 import org.gms.client.Character;
 import org.gms.client.Client;
-import org.gms.client.inventory.Inventory;
-import org.gms.client.inventory.InventoryType;
+import org.gms.client.Stat;
 import org.gms.client.inventory.Item;
-import org.gms.client.inventory.ItemFactory;
-import org.gms.client.inventory.manipulator.InventoryManipulator;
+import org.gms.client.inventory.MerchantStorage;
+import org.gms.client.inventory.manipulator.MerchantDelivery;
 import org.gms.net.server.Server;
 import org.gms.net.server.world.World;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.gms.server.ItemInformationProvider;
 import org.gms.server.maps.HiredMerchant;
 import org.gms.service.NoteService;
 import org.gms.util.DatabaseConnection;
@@ -47,6 +45,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 
@@ -63,34 +62,6 @@ public class FredrickProcessor {
 
     public FredrickProcessor(NoteService noteService) {
         this.noteService = noteService;
-    }
-
-    private static byte canRetrieveFromFredrick(Character chr, List<Pair<Item, InventoryType>> items) {
-        if (!Inventory.checkSpotsAndOwnership(chr, items)) {
-            List<Integer> itemids = new LinkedList<>();
-            for (Pair<Item, InventoryType> it : items) {
-                itemids.add(it.getLeft().getItemId());
-            }
-
-            if (chr.canHoldUniques(itemids)) {
-                return 0x22;
-            } else {
-                return 0x20;
-            }
-        }
-
-        int netMeso = chr.getMerchantNetMeso();
-        if (netMeso > 0) {
-            if (!chr.canHoldMeso(netMeso)) {
-                return 0x1F;
-            }
-        } else {
-            if (chr.getMeso() < -1 * netMeso) {
-                return 0x21;
-            }
-        }
-
-        return 0x0;
     }
 
     /**
@@ -119,62 +90,25 @@ public class FredrickProcessor {
         return msg;
     }
 
-    public static void removeFredrickLog(int cid) {
-        try (Connection con = DatabaseConnection.getConnection()) {
-            removeFredrickLog(con, cid);
-        } catch (SQLException sqle) {
-            sqle.printStackTrace();
-        }
-    }
-
-    private static void removeFredrickLog(Connection con, int cid) throws SQLException {
-        try (PreparedStatement ps = con.prepareStatement("DELETE FROM `fredstorage` WHERE `cid` = ?")) {
-            ps.setInt(1, cid);
-            ps.executeUpdate();
-        }
-    }
-
-    public static void insertFredrickLog(int cid) {
-        try (Connection con = DatabaseConnection.getConnection()) {
-
-            removeFredrickLog(con, cid);
-            try (PreparedStatement ps = con.prepareStatement("INSERT INTO `fredstorage` (`cid`, `daynotes`, `timestamp`) VALUES (?, 0, ?)")) {
-                ps.setInt(1, cid);
-                ps.setTimestamp(2, new Timestamp(System.currentTimeMillis()));
-                ps.executeUpdate();
-            }
-        } catch (SQLException sqle) {
-            sqle.printStackTrace();
-        }
-    }
-
-    private static void removeFredrickReminders(List<Pair<Integer, Integer>> expiredCids) {
-        List<String> expiredCnames = new LinkedList<>();
-        for (Pair<Integer, Integer> id : expiredCids) {
-            String name = Character.getNameById(id.getLeft());
-            if (name != null) {
-                expiredCnames.add(name);
-            }
-        }
-
+    private static void removeFredrickReminders(List<String> names) throws SQLException {
         try (Connection con = DatabaseConnection.getConnection();
-             PreparedStatement ps = con.prepareStatement("DELETE FROM `notes` WHERE `from` LIKE ? AND `to` LIKE ?")) {
-            ps.setString(1, "FREDRICK");
-
-            for (String cname : expiredCnames) {
-                ps.setString(2, cname);
-                ps.executeBatch();
+             PreparedStatement ps = con.prepareStatement("DELETE FROM `notes` WHERE `from` = 'FREDRICK' AND `to` = ?")) {
+            for (String name : names) {
+                ps.setString(1, name);
+                ps.addBatch();
             }
-        } catch (SQLException e) {
-            e.printStackTrace();
+            ps.executeBatch();
         }
     }
+
+    private record Expired(int cid, int world, String name) {}
 
     public void runFredrickSchedule() {
-        try (Connection con = DatabaseConnection.getConnection()) {
-            List<Pair<Integer, Integer>> expiredCids = new LinkedList<>();
+        try {
+            List<Expired> expiredCids = new ArrayList<>();
             List<Pair<Pair<Integer, String>, Integer>> notifCids = new LinkedList<>();
-            try (PreparedStatement ps = con.prepareStatement("SELECT * FROM fredstorage f LEFT JOIN (SELECT id, name, world, lastLogoutTime FROM characters) AS c ON c.id = f.cid");
+            try (Connection con = DatabaseConnection.getConnection();
+                 PreparedStatement ps = con.prepareStatement("SELECT * FROM fredstorage f LEFT JOIN (SELECT id, name, world, lastLogoutTime FROM characters) AS c ON c.id = f.cid");
                  ResultSet rs = ps.executeQuery()) {
                 long curTime = System.currentTimeMillis();
 
@@ -189,13 +123,13 @@ public class FredrickProcessor {
                     // 直接当作过期清理掉，顺便把残留的雇佣商店物品和金币记录一并回收。
                     String name = rs.getString("name");
                     if (name == null) {
-                        expiredCids.add(new Pair<>(cid, world));
+                        expiredCids.add(new Expired(cid, world, null));
                         continue;
                     }
 
                     int elapsedDays = timestampElapsedDays(ts, curTime);
                     if (elapsedDays > 100) {
-                        expiredCids.add(new Pair<>(cid, world));
+                        expiredCids.add(new Expired(cid, world, name));
                     } else {
                         int notifDay = dailyReminders[daynotes];
 
@@ -220,48 +154,24 @@ public class FredrickProcessor {
             }
 
             if (!expiredCids.isEmpty()) {
-                try (PreparedStatement ps = con.prepareStatement("DELETE FROM `inventoryitems` WHERE `type` = ? AND `characterid` = ?")) {
-                    ps.setInt(1, ItemFactory.MERCHANT.getValue());
-
-                    for (Pair<Integer, Integer> cid : expiredCids) {
-                        ps.setInt(2, cid.getLeft());
-                        ps.addBatch();
+                List<String> names = new ArrayList<>(expiredCids.size());
+                for (Expired entry : expiredCids) {
+                    try (var storage = new MerchantStorage()) {
+                        if (!storage.expire(entry.cid)) continue;
+                        storage.commit();
                     }
-
-                    ps.executeBatch();
+                    if (entry.name == null) continue;
+                    names.add(entry.name);
+                    World world = Server.getInstance().getWorld(entry.world);
+                    Character chr = world == null ? null : world.getPlayerStorage().getCharacterById(entry.cid);
+                    if (chr != null) chr.syncMerchantMeso(0);
                 }
-
-                try (PreparedStatement ps = con.prepareStatement("UPDATE `characters` SET `MerchantMesos` = 0 WHERE `id` = ?")) {
-                    for (Pair<Integer, Integer> cid : expiredCids) {
-                        ps.setInt(1, cid.getLeft());
-                        ps.addBatch();
-
-                        World wserv = Server.getInstance().getWorld(cid.getRight());
-                        if (wserv != null) {
-                            Character chr = wserv.getPlayerStorage().getCharacterById(cid.getLeft());
-                            if (chr != null) {
-                                chr.setMerchantMeso(0);
-                            }
-                        }
-                    }
-
-                    ps.executeBatch();
-                }
-
-                removeFredrickReminders(expiredCids);
-
-                try (PreparedStatement ps = con.prepareStatement("DELETE FROM `fredstorage` WHERE `cid` = ?")) {
-                    for (Pair<Integer, Integer> cid : expiredCids) {
-                        ps.setInt(1, cid.getLeft());
-                        ps.addBatch();
-                    }
-
-                    ps.executeBatch();
-                }
+                if (!names.isEmpty()) removeFredrickReminders(names);
             }
 
             if (!notifCids.isEmpty()) {
-                try (PreparedStatement ps = con.prepareStatement("UPDATE `fredstorage` SET `daynotes` = ? WHERE `cid` = ?")) {
+                try (Connection con = DatabaseConnection.getConnection();
+                     PreparedStatement ps = con.prepareStatement("UPDATE `fredstorage` SET `daynotes` = ? WHERE `cid` = ?")) {
                     for (Pair<Pair<Integer, String>, Integer> cid : notifCids) {
                         ps.setInt(1, cid.getRight());
                         ps.setInt(2, cid.getLeft().getLeft());
@@ -275,21 +185,32 @@ public class FredrickProcessor {
                 }
             }
         } catch (SQLException e) {
-            e.printStackTrace();
+            log.error("Failed to process Fredrick reminders and expired items", e);
         }
     }
 
-    private static boolean deleteFredrickItems(int cid) {
-        try (Connection con = DatabaseConnection.getConnection();
-             PreparedStatement ps = con.prepareStatement("DELETE FROM `inventoryitems` WHERE `type` = ? AND `characterid` = ?")) {
-            ps.setInt(1, ItemFactory.MERCHANT.getValue());
-            ps.setInt(2, cid);
-            ps.executeUpdate();
-
-            return true;
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return false;
+    private static byte retrieve(Client client, Character chr) throws SQLException {
+        int owner = chr.getId();
+        try (var storage = new MerchantStorage(); var delivery = new MerchantDelivery(client)) {
+            int balance = storage.netBalance(owner);
+            var stored = storage.loadItems(owner);
+            List<Item> items = new ArrayList<>(stored.size());
+            for (var entry : stored) items.add(entry.getLeft());
+            if (!delivery.prepare(items)) {
+                List<Integer> ids = new ArrayList<>(items.size());
+                for (Item item : items) ids.add(item.getItemId());
+                return (byte) (chr.canHoldUniques(ids) ? 0x22 : 0x20);
+            }
+            storage.clearItems(owner);
+            storage.setBalance(owner, 0);
+            storage.clearLog(owner);
+            if (!chr.settleMerchantMeso(balance, storage)) {
+                return (byte) (balance > 0 ? 0x1F : 0x21);
+            }
+            chr.syncMerchantMeso(0);
+            delivery.deliver();
+            if (balance != 0) chr.updateSingleStat(Stat.MESO, chr.getMeso());
+            return 0x1E;
         }
     }
 
@@ -298,11 +219,7 @@ public class FredrickProcessor {
             try {
                 Character chr = c.getPlayer();
 
-                // Dupe guard: while a hired merchant is open (or being set up), the listed items live both in the
-                // in-memory items list and in the DB (type=6). Allowing a retrieve here would delete the DB copy
-                // and return it to the inventory while the in-memory copy stays on the shelf, so the same item can
-                // be claimed twice (via takeItemBack / closeShop saveItems). The disconnect-recovery path
-                // (HiredMerchantRequest) closes the store first and sets hasMerchant=false, so it is unaffected.
+                // 营业或设置期间，type=6 记录属于货架，不能同时从弗雷德里克领取。
                 HiredMerchant active = c.getWorldServer().getHiredMerchant(chr.getId());
                 if (chr.hasMerchant() || (active != null && active.isOwner(chr))) {
                     chr.dropMessage(1, "取回存放物品前，请先关闭你的雇佣商店。");
@@ -310,41 +227,14 @@ public class FredrickProcessor {
                     return;
                 }
 
-                List<Pair<Item, InventoryType>> items;
                 try {
-                    items = ItemFactory.MERCHANT.loadItems(chr.getId(), false);
-
-                    byte response = canRetrieveFromFredrick(chr, items);
-                    if (response != 0) {
-                        chr.sendPacket(PacketCreator.fredrickMessage(response));
-                        return;
+                    synchronized (chr) {
+                        chr.sendPacket(PacketCreator.fredrickMessage(retrieve(c, chr)));
                     }
-
-                    if (!deleteFredrickItems(chr.getId())) {
-                        chr.message("发生了未知错误。");
-                        return;
-                    }
-
-                    chr.withdrawMerchantMesos();
-
-                    HiredMerchant merchant = chr.getHiredMerchant();
-
-                    // 当前关联也可能是正在访问的其他玩家商店，只清理领取者自己的货架。
-                    if (merchant != null && merchant.isOwner(chr)) {
-                        merchant.clearItems();
-                    }
-
-                    for (Pair<Item, InventoryType> it : items) {
-                        Item item = it.getLeft();
-                        InventoryManipulator.addFromDrop(chr.getClient(), item, false);
-                        String itemName = ItemInformationProvider.getInstance().getName(item.getItemId());
-                        log.debug("Chr {} gained {}x {} ({})", chr.getName(), item.getQuantity(), itemName, item.getItemId());
-                    }
-
-                    chr.sendPacket(PacketCreator.fredrickMessage((byte) 0x1E));
-                    removeFredrickLog(chr.getId());
                 } catch (SQLException ex) {
-                    ex.printStackTrace();
+                    log.error("Failed to retrieve merchant storage for {}", chr.getId(), ex);
+                    chr.message("发生了未知错误。");
+                    chr.sendPacket(PacketCreator.enableActions());
                 }
             } finally {
                 c.releaseClient();

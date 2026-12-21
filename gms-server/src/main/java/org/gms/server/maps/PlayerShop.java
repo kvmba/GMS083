@@ -23,11 +23,10 @@ package org.gms.server.maps;
 
 import org.gms.client.Character;
 import org.gms.client.Client;
-import org.gms.client.inventory.Inventory;
 import org.gms.client.inventory.InventoryType;
 import org.gms.client.inventory.Item;
-import org.gms.client.inventory.manipulator.InventoryManipulator;
 import org.gms.client.inventory.manipulator.KarmaManipulator;
+import org.gms.client.inventory.manipulator.MerchantDelivery;
 import org.gms.net.packet.Packet;
 import org.gms.server.Trade;
 import org.gms.util.PacketCreator;
@@ -215,34 +214,30 @@ public class PlayerShop extends AbstractMapObject {
         }
     }
 
-    private void removeFromSlot(int slot) {
-        items.remove(slot);
-    }
-
-    private static boolean canBuy(Client c, Item newItem) {
-        return InventoryManipulator.checkSpace(c, newItem.getItemId(), newItem.getQuantity(), newItem.getOwner()) && InventoryManipulator.addFromDrop(c, newItem, false);
+    private static boolean deliverPurchase(Client c, Item item) {
+        try (var delivery = new MerchantDelivery(c)) {
+            if (!delivery.prepare(List.of(item))) return false;
+            delivery.deliver();
+            return true;
+        }
     }
 
     public void takeItemBack(int slot, Character chr) {
         synchronized (items) {
             PlayerShopItem shopItem = items.get(slot);
-            if (shopItem.isExist()) {
-                if (shopItem.getBundles() > 0) {
-                    Item iitem = shopItem.getItem().copy();
-                    int totalQuantity = shopItem.getItem().getQuantity() * shopItem.getBundles();
-                    iitem.setQuantity((short) Math.min(totalQuantity, Short.MAX_VALUE));
-
-                    if (!Inventory.checkSpot(chr, iitem)) {
-                        chr.sendPacket(PacketCreator.serverNotice(1, "请在你的背包中空出一个位置再取回物品。"));
-                        chr.sendPacket(PacketCreator.enableActions());
-                        return;
-                    }
-
-                    InventoryManipulator.addFromDrop(chr.getClient(), iitem, true);
+            if (!shopItem.isExist() || shopItem.getBundles() <= 0) return;
+            Item item = shopItem.copyBundles(shopItem.getBundles());
+            short quantity = item.getQuantity();
+            try (var delivery = new MerchantDelivery(chr.getClient())) {
+                if (!delivery.prepare(List.of(item))) {
+                    chr.sendPacket(PacketCreator.serverNotice(1, "请在你的背包中空出一个位置再取回物品。"));
+                    chr.sendPacket(PacketCreator.enableActions());
+                    return;
                 }
-
-                removeFromSlot(slot);
-                chr.sendPacket(PacketCreator.getPlayerShopItemUpdate(this));
+                items.remove(slot);
+                delivery.deliver();
+                chr.sendPacket(PacketCreator.getShowItemGain(item.getItemId(), quantity));
+                chr.sendPacket(PacketCreator.removeShopItem(items.size(), slot));
             }
         }
     }
@@ -274,9 +269,7 @@ public class PlayerShop extends AbstractMapObject {
                     return false;
                 }
 
-                Item newItem = pItem.getItem().copy();
-
-                newItem.setQuantity((short) ((pItem.getItem().getQuantity() * quantity)));
+                Item newItem = pItem.copyBundles(quantity);
                 if (newItem.getInventoryType().equals(InventoryType.EQUIP) && newItem.getQuantity() > 1) {
                     c.sendPacket(PacketCreator.enableActions());
                     return false;
@@ -295,7 +288,7 @@ public class PlayerShop extends AbstractMapObject {
                             return false;
                         }
 
-                        if (canBuy(c, newItem)) {
+                        if (deliverPurchase(c, newItem)) {
                             c.getPlayer().gainMeso(-price, false);
                             price -= Trade.getFee(price);  // thanks BHB for pointing out trade fees not applying here
                             owner.gainMeso(price, true);

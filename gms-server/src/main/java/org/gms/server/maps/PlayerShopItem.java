@@ -31,6 +31,8 @@ public class PlayerShopItem {
     private short bundles;
     private int price;
     private boolean doesExist;
+    // 仅持久化的雇佣店商品使用，货架下标在整理、取回后会变化。
+    long inventoryItemId;
 
     public PlayerShopItem(Item item, short bundles, int price) {
         this.item = item;
@@ -49,6 +51,12 @@ public class PlayerShopItem {
 
     public Item getItem() {
         return item;
+    }
+
+    Item copyBundles(short count) {
+        Item copy = item.copy();
+        copy.setQuantity((short) (item.getQuantity() * count));
+        return copy;
     }
 
     public short getBundles() {

@@ -25,7 +25,7 @@ import lombok.Getter;
 import org.gms.client.Character;
 import org.gms.client.*;
 import org.gms.client.inventory.Item;
-import org.gms.client.inventory.ItemFactory;
+import org.gms.client.inventory.MerchantStorage;
 import org.gms.client.inventory.Pet;
 import org.gms.config.GameConfig;
 import org.gms.constants.game.GameConstants;
@@ -504,14 +504,11 @@ public class NPCConversationManager extends AbstractPlayerInteraction {
 
     public boolean hasMerchantItems() {
         try {
-            if (!ItemFactory.MERCHANT.loadItems(getPlayer().getId(), false).isEmpty()) {
-                return true;
-            }
+            return MerchantStorage.hasPending(getPlayer().getId());
         } catch (SQLException e) {
             e.printStackTrace();
             return false;
         }
-        return getPlayer().getMerchantMeso() != 0;
     }
 
     public void showFredrick() {

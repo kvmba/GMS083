@@ -111,6 +111,8 @@ import org.gms.server.movement.LifeMovementFragment;
 import java.awt.*;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.sql.SQLException;
 import java.util.*;
@@ -3370,13 +3372,33 @@ public class PacketCreator {
     public static Packet getPlayerShopItemUpdate(PlayerShop shop) {
         final OutPacket p = OutPacket.create(SendOpcode.PLAYER_INTERACTION);
         p.writeByte(PlayerInteractionHandler.Action.UPDATE_MERCHANT.getCode());
-        p.writeByte(shop.getItems().size());
-        for (PlayerShopItem item : shop.getItems()) {
+        writeShopItems(p, shop.getItems());
+        return p;
+    }
+
+    private static void writeShopItems(OutPacket p, List<PlayerShopItem> items) {
+        p.writeByte(items.size());
+        for (PlayerShopItem item : items) {
             p.writeShort(item.getBundles());
             p.writeShort(item.getItem().getQuantity());
             p.writeInt(item.getPrice());
             addItemInfo(p, item.getItem(), true);
         }
+    }
+
+    /** 仅用于实际移除货架位置的取回操作，售罄占位仍用 0x19。 */
+    public static Packet removeShopItem(int remaining, int slot) {
+        OutPacket p = OutPacket.create(SendOpcode.PLAYER_INTERACTION);
+        p.writeByte(PlayerInteractionHandler.Action.REMOVE_ITEM.getCode());
+        p.writeByte(remaining);
+        p.writeShort(slot);
+        return p;
+    }
+
+    public static Packet organizeHiredMerchant(int mesos) {
+        OutPacket p = OutPacket.create(SendOpcode.PLAYER_INTERACTION);
+        p.writeByte(PlayerInteractionHandler.Action.MERCHANT_ORGANIZE.getCode());
+        p.writeInt(mesos);
         return p;
     }
 
@@ -5176,7 +5198,8 @@ public class PacketCreator {
                 addItemInfo(p, item.getLeft(), true);
             }
         } catch (SQLException e) {
-            e.printStackTrace();
+            org.slf4j.LoggerFactory.getLogger(PacketCreator.class).error("Failed to load merchant items for {}", chr.getId(), e);
+            return serverNotice(1, "暂时无法读取寄存物品，请稍后再试。");
         }
         p.skip(3);
         return p;
@@ -5382,18 +5405,29 @@ public class PacketCreator {
     }
 
     public static Packet updateHiredMerchant(HiredMerchant hm, Character chr) {
-        final OutPacket p = OutPacket.create(SendOpcode.PLAYER_INTERACTION);
-        p.writeByte(PlayerInteractionHandler.Action.UPDATE_MERCHANT.getCode());
-        p.writeInt(hm.isOwner(chr) ? chr.getMerchantMeso() : chr.getMeso());
-        List<PlayerShopItem> items = hm.getItems();
-        p.writeByte(items.size());
-        for (PlayerShopItem item : items) {
-            p.writeShort(item.getBundles());
-            p.writeShort(item.getItem().getQuantity());
-            p.writeInt(item.getPrice());
-            addItemInfo(p, item.getItem(), true);
+        return new HiredMerchantUpdate(hm.isOwner(chr) ? chr.getMerchantMeso() : chr.getMeso(), hm.getItems());
+    }
+
+    /** 货架只编码一次。异步发送时，每位访客在自己的字节副本中读取自己的钱包。 */
+    public static final class HiredMerchantUpdate extends ByteBufOutPacket {
+        private final int mesos;
+
+        private HiredMerchantUpdate(int mesos, List<PlayerShopItem> items) {
+            super(SendOpcode.PLAYER_INTERACTION);
+            this.mesos = mesos;
+            writeByte(PlayerInteractionHandler.Action.UPDATE_MERCHANT.getCode());
+            writeInt(mesos);
+            writeShopItems(this, items);
         }
-        return p;
+
+        public Packet forVisitor(int balance) {
+            if (balance == mesos) return this;
+            return () -> {
+                byte[] bytes = getBytes();
+                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(Short.BYTES + 1, balance);
+                return bytes;
+            };
+        }
     }
 
     public static Packet hiredMerchantChat(String message, byte slot) {

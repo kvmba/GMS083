@@ -35,7 +35,6 @@ import org.gms.client.inventory.manipulator.InventoryManipulator;
 import org.gms.client.keybind.KeyBinding;
 import org.gms.client.keybind.QuickslotBinding;
 import org.gms.client.processor.action.PetAutopotProcessor;
-import org.gms.client.processor.npc.FredrickProcessor;
 import org.gms.config.GameConfig;
 import org.gms.constants.game.DelayedQuestUpdate;
 import org.gms.constants.game.ExpTable;
@@ -293,7 +292,7 @@ public class Character extends AbstractCharacterObject {
     private final AtomicInteger meso = new AtomicInteger();
     private final AtomicInteger chair = new AtomicInteger(-1);
     private long totalExpGained = 0;
-    private int merchantmeso;
+    private volatile int merchantmeso;
     @Getter
     @Setter
     private BuddyList buddylist;
@@ -5271,28 +5270,12 @@ public class Character extends AbstractCharacterObject {
     }
 
     public int getMerchantNetMeso() {
-        int elapsedDays = 0;
-
-        try (Connection con = DatabaseConnection.getConnection();
-             PreparedStatement ps = con.prepareStatement("SELECT `timestamp` FROM `fredstorage` WHERE `cid` = ?")) {
-            ps.setInt(1, id);
-
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    elapsedDays = FredrickProcessor.timestampElapsedDays(rs.getTimestamp(1), System.currentTimeMillis());
-                }
-            }
+        try (Connection con = DatabaseConnection.getConnection()) {
+            return MerchantStorage.netBalance(con, id, false);
         } catch (SQLException e) {
-            e.printStackTrace();
+            log.error("Failed to read merchant proceeds for {}", id, e);
+            return 0;
         }
-
-        if (elapsedDays > 100) {
-            elapsedDays = 100;
-        }
-
-        long netMeso = merchantmeso; // negative mesos issues found thanks to Flash, Vcoc
-        netMeso = (netMeso * (100 - elapsedDays)) / 100;
-        return (int) netMeso;
     }
 
     public GuildCharacter getMGC() {
@@ -5546,11 +5529,6 @@ public class Character extends AbstractCharacterObject {
                 }
             } else {
                 merchant.removeVisitor(this);
-            }
-            try {
-                merchant.saveItems(false);
-            } catch (SQLException e) {
-                log.error(I18nUtil.getLogMessage("Character.closeHiredMerchant.error1") + "{}", name, e);
             }
         }
     }
@@ -6769,7 +6747,7 @@ public class Character extends AbstractCharacterObject {
         chr.setMp(charactersDO.getMp());
         chr.setMaxMp(charactersDO.getMaxmp());
         chr.setHpMpApUsed(charactersDO.getHpMpUsed());
-        chr.setHasMerchant(charactersDO.getHasmerchant());
+        chr.hasMerchant = charactersDO.getHasmerchant();
         chr.setRemainingAp(charactersDO.getAp());
         int[] remainingSps = new int[10];
         Arrays.fill(remainingSps, 0);
@@ -6782,7 +6760,7 @@ public class Character extends AbstractCharacterObject {
         }
         chr.setRemainingSp(remainingSps);
         chr.setMeso(charactersDO.getMeso());
-        chr.setMerchantMeso(charactersDO.getMerchantmesos());
+        chr.merchantmeso = charactersDO.getMerchantmesos();
         chr.setGMLevel(charactersDO.getGm());
         chr.setSkinColor(SkinColor.getById(charactersDO.getSkincolor()));
         chr.setGender(charactersDO.getGender());
@@ -8480,45 +8458,43 @@ public class Character extends AbstractCharacterObject {
         hasMerchant = set;
     }
 
-    public void addMerchantMesos(int add) {
-        final int newAmount = (int) Math.min((long) merchantmeso + add, Integer.MAX_VALUE);
-        setMerchantMeso(newAmount);
+    /** 数据库已在商店事务中写入，不再用登录时的旧余额覆盖成交收益。 */
+    public void syncMerchantMeso(int balance) {
+        merchantmeso = balance;
     }
 
-    public void setMerchantMeso(int set) {
-        characterService.update(CharactersDO.builder()
-                .id(id)
-                .merchantmesos(set)
-                .build());
-        merchantmeso = set;
+    /** 提交时再次核对钱包余额。调用方完成货架和背包变更后再发包，避免断线中断发货。 */
+    public boolean settleMerchantMeso(int change, MerchantStorage storage) throws SQLException {
+        petLock.lock();
+        try {
+            long next = (long) meso.get() + change;
+            if (next < 0 || next > Integer.MAX_VALUE) return false;
+            if (storage != null) storage.commit();
+            meso.set((int) next);
+            return true;
+        } finally {
+            petLock.unlock();
+        }
     }
 
-    public synchronized void withdrawMerchantMesos() {
-        int merchantMeso = this.getMerchantNetMeso();
-        int playerMeso = this.getMeso();
-
-        if (merchantMeso > 0) {
-            int possible = Integer.MAX_VALUE - playerMeso;
-
-            if (possible > 0) {
-                if (possible < merchantMeso) {
-                    this.gainMeso(possible, false);
-                    this.setMerchantMeso(merchantMeso - possible);
-                } else {
-                    this.gainMeso(merchantMeso, false);
-                    this.setMerchantMeso(0);
-                }
+    public synchronized boolean withdrawMerchantMesos() {
+        try (var storage = new MerchantStorage()) {
+            int balance = storage.netBalance(id);
+            petLock.lock();
+            try {
+                int amount = Math.clamp(balance, -meso.get(), Integer.MAX_VALUE - meso.get());
+                if (amount == 0 && balance > 0) return true;
+                storage.setBalance(id, balance - amount);
+                storage.commit();
+                merchantmeso = balance - amount;
+                gainMeso(amount, false);
+                return true;
+            } finally {
+                petLock.unlock();
             }
-        } else {
-            int nextMeso = playerMeso + merchantMeso;
-
-            if (nextMeso < 0) {
-                this.gainMeso(-playerMeso, false);
-                this.setMerchantMeso(merchantMeso + playerMeso);
-            } else {
-                this.gainMeso(merchantMeso, false);
-                this.setMerchantMeso(0);
-            }
+        } catch (SQLException e) {
+            log.error("Failed to withdraw merchant proceeds for {}", id, e);
+            return false;
         }
     }
 

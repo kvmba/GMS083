@@ -23,7 +23,7 @@ package org.gms.net.server.channel.handlers;
 
 import org.gms.client.Character;
 import org.gms.client.Client;
-import org.gms.client.inventory.ItemFactory;
+import org.gms.client.inventory.MerchantStorage;
 import org.gms.constants.game.GameConstants;
 import org.gms.net.AbstractPacketHandler;
 import org.gms.net.packet.InPacket;
@@ -101,7 +101,7 @@ public final class HiredMerchantRequest extends AbstractPacketHandler {
             }
 
             try {
-                if (!ItemFactory.MERCHANT.loadItems(chr.getId(), false).isEmpty() || chr.getMerchantMeso() != 0) {
+                if (MerchantStorage.hasPending(chr.getId())) {
                     chr.dropMessage(5, "你未完成的商店已关闭。请到弗雷德里克处取回物品。");
                     chr.sendPacket(PacketCreator.retrieveFirstMessage());
                 } else {
@@ -122,7 +122,7 @@ public final class HiredMerchantRequest extends AbstractPacketHandler {
         }
 
         try {
-            if (ItemFactory.MERCHANT.loadItems(chr.getId(), false).isEmpty() && chr.getMerchantMeso() == 0) {
+            if (!MerchantStorage.hasPending(chr.getId())) {
                 c.sendPacket(PacketCreator.hiredMerchantBox());
             } else {
                 chr.sendPacket(PacketCreator.retrieveFirstMessage());

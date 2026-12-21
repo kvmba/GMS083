@@ -27,6 +27,7 @@ import org.gms.client.autoban.AutobanFactory;
 import org.gms.client.inventory.Inventory;
 import org.gms.client.inventory.InventoryType;
 import org.gms.client.inventory.Item;
+import org.gms.client.inventory.MerchantStorage;
 import org.gms.client.inventory.manipulator.InventoryManipulator;
 import org.gms.client.inventory.manipulator.KarmaManipulator;
 import org.gms.config.GameConfig;
@@ -273,6 +274,16 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                             return;
                         }
 
+                        try {
+                            if (MerchantStorage.hasPending(chr.getId())) {
+                                chr.sendPacket(PacketCreator.retrieveFirstMessage());
+                                return;
+                            }
+                        } catch (SQLException ex) {
+                            log.error("Failed to check merchant storage for {}", chr.getId(), ex);
+                            c.sendPacket(PacketCreator.enableActions());
+                            return;
+                        }
                         HiredMerchant merchant = new HiredMerchant(chr, desc, itemId);
                         Channel channelServer = chr.getClient().getChannelServer();
                         boolean channelAdded = channelServer.addHiredMerchant(chr.getId(), merchant);
@@ -631,100 +642,62 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
 
                 short perBundle = p.readShort();
 
-                if (ItemConstants.isRechargeable(ivItem.getItemId())) {
+                boolean rechargeable = ItemConstants.isRechargeable(ivItem.getItemId());
+                if (rechargeable) {
                     perBundle = 1;
                     bundles = 1;
-                } else if (ivItem.getQuantity() < (bundles * perBundle)) {     // thanks GabrielSin for finding a dupe here //感谢GabrielSin在这里找到了一个骗子
-                    c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
-                    c.sendPacket(PacketCreator.enableActions());
-                    return;
                 }
 
                 int price = p.readInt();
-                if (perBundle <= 0 || perBundle * bundles > 2000 || bundles <= 0 || price <= 0 || price > Integer.MAX_VALUE) {
+                if (perBundle <= 0 || perBundle * bundles > 2000 || bundles <= 0 || price <= 0) {
                     AutobanFactory.PACKET_EDIT.alert(chr, chr.getName() + I18nUtil.getMessage("PlayerInteractionHandler.message10"));
                     log.warn(I18nUtil.getLogMessage("PlayerInteractionHandler.warn5"),
                             chr.getName(), perBundle, perBundle * bundles, bundles, price);
                     return;
                 }
 
-                Item sellItem = ivItem.copy();
-                if (!ItemConstants.isRechargeable(ivItem.getItemId())) {
-                    sellItem.setQuantity(perBundle);
-                }
-
-                PlayerShopItem shopItem = new PlayerShopItem(sellItem, bundles, price);
                 PlayerShop shop = chr.getPlayerShop();
                 HiredMerchant merchant = chr.getHiredMerchant();
-                if (shop != null && shop.isOwner(chr)) {
-                    Inventory inv = chr.getInventory(ivType);
-                    inv.lockInventory();
-                    try {
-                        Item checkItem = inv.getItem(slot);
-                        if (checkItem == null || checkItem.getItemId() != ivItem.getItemId() || checkItem.getQuantity() < (bundles * perBundle)) {
-                            c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
-                            c.sendPacket(PacketCreator.enableActions());
-                            return;
-                        }
+                boolean personal = shop != null && shop.isOwner(chr);
+                if (!personal && (merchant == null || !merchant.isOwner(chr))) {
+                    c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message13")));
+                    return;
+                }
+                if (!personal && ivType == InventoryType.CASH && merchant.isPublished()) {
+                    c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message12")));
+                    return;
+                }
 
-                        if (shop.isOpen() || !shop.addItem(shopItem)) { // thanks Vcoc for pointing an exploit with unlimited shop slots    //感谢Vcoc指出了一个具有无限商店插槽的漏洞
-                            c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message11")));
-                            return;
-                        }
-
-                        if (ItemConstants.isRechargeable(ivItem.getItemId())) {
-                            InventoryManipulator.removeFromSlot(c, ivType, slot, ivItem.getQuantity(), true);
-                        } else {
-                            InventoryManipulator.removeFromSlot(c, ivType, slot, (short) (bundles * perBundle), true);
-                        }
-                    } finally {
-                        inv.unlockInventory();
-                    }
-
-                    c.sendPacket(PacketCreator.getPlayerShopItemUpdate(shop));
-                } else if (merchant != null && merchant.isOwner(chr)) {
-                    if (ivType.equals(InventoryType.CASH) && merchant.isPublished()) {
-                        c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message12")));
+                Inventory inv = chr.getInventory(ivType);
+                inv.lockInventory();
+                try {
+                    // 持锁后再复制，确保飞镖和子弹上架、移除的是同一整组。
+                    if (inv.getItem(slot) != ivItem || ivItem.getQuantity() < bundles * perBundle) {
+                        c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
+                        c.sendPacket(PacketCreator.enableActions());
                         return;
                     }
-
-                    Inventory inv = chr.getInventory(ivType);
-                    inv.lockInventory();
-                    try {
-                        Item checkItem = inv.getItem(slot);
-                        if (checkItem == null || checkItem.getItemId() != ivItem.getItemId() || checkItem.getQuantity() < (bundles * perBundle)) {
-                            c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message7")));
-                            c.sendPacket(PacketCreator.enableActions());
-                            return;
-                        }
-
-                        if (merchant.isOpen() || !merchant.addItem(shopItem)) { // thanks Vcoc for pointing an exploit with unlimited shop slots    //感谢Vcoc指出了一个具有无限商店插槽的漏洞
-                            c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message11")));
-                            return;
-                        }
-
-                        if (ItemConstants.isRechargeable(ivItem.getItemId())) {
-                            InventoryManipulator.removeFromSlot(c, ivType, slot, ivItem.getQuantity(), true);
-                        } else {
-                            InventoryManipulator.removeFromSlot(c, ivType, slot, (short) (bundles * perBundle), true);
-                        }
-                    } finally {
-                        inv.unlockInventory();
+                    Item sellItem = ivItem.copy();
+                    if (!rechargeable) sellItem.setQuantity(perBundle);
+                    PlayerShopItem listing = new PlayerShopItem(sellItem, bundles, price);
+                    boolean added = personal ? !shop.isOpen() && shop.addItem(listing) : merchant.addItem(listing);
+                    if (!added) {
+                        c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message11")));
+                        c.sendPacket(PacketCreator.enableActions());
+                        return;
                     }
+                    InventoryManipulator.removeFromSlot(c, ivType, slot, (short) (bundles * sellItem.getQuantity()), true);
+                } finally {
+                    inv.unlockInventory();
+                }
 
+                if (personal) {
+                    c.sendPacket(PacketCreator.getPlayerShopItemUpdate(shop));
+                } else {
                     c.sendPacket(PacketCreator.updateHiredMerchant(merchant, chr));
-
                     if (GameConfig.getServerBoolean("use_enforce_merchant_save")) {
                         chr.saveCharToDB(false);
                     }
-
-                    try {
-                        merchant.saveItems(false);   // thanks Masterrulax for realizing yet another dupe with merchants/Fredrick   //感谢Masterrulax再次欺骗商家/弗雷德里克
-                    } catch (SQLException ex) {
-                        ex.printStackTrace();
-                    }
-                } else {
-                    c.sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("PlayerInteractionHandler.message13")));
                 }
             } else if (mode == Action.REMOVE_ITEM.getCode()) {
                 if (isTradeOpen(chr)) {
@@ -789,14 +762,14 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                     return;
                 }
 
-                merchant.withdrawMesos(chr);
+                if (!merchant.withdrawMesos(chr)) return;
                 merchant.clearInexistentItems();
 
                 if (merchant.getItems().isEmpty()) {
                     merchant.closeOwnerMerchant(chr);
                     return;
                 }
-                c.sendPacket(PacketCreator.updateHiredMerchant(merchant, chr));
+                c.sendPacket(PacketCreator.organizeHiredMerchant(chr.getMerchantMeso()));
 
             } else if (mode == Action.BUY.getCode() || mode == Action.MERCHANT_BUY.getCode()) {
                 if (isTradeOpen(chr)) {
@@ -819,7 +792,6 @@ public final class PlayerInteractionHandler extends AbstractPacketHandler {
                     }
                 } else if (merchant != null && !merchant.isOwner(chr)) {
                     merchant.buy(c, itemid, quantity);
-                    merchant.broadcastToVisitorsThreadsafe(PacketCreator.updateHiredMerchant(merchant, chr));
                 }
             } else if (mode == Action.TAKE_ITEM_BACK.getCode()) {
                 if (isTradeOpen(chr)) {

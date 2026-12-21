@@ -23,14 +23,13 @@ package org.gms.server.maps;
 
 import org.gms.client.Character;
 import org.gms.client.Client;
-import org.gms.client.inventory.Inventory;
-import org.gms.client.inventory.InventoryType;
+import org.gms.client.Stat;
 import org.gms.client.inventory.Item;
-import org.gms.client.inventory.ItemFactory;
-import org.gms.client.inventory.manipulator.InventoryManipulator;
+import org.gms.client.inventory.MerchantStorage;
 import org.gms.client.inventory.manipulator.KarmaManipulator;
-import org.gms.client.processor.npc.FredrickProcessor;
+import org.gms.client.inventory.manipulator.MerchantDelivery;
 import org.gms.config.GameConfig;
+import org.gms.extension.runtime.HostHooks;
 import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
 import org.gms.net.server.channel.Channel;
@@ -43,7 +42,6 @@ import org.gms.util.PacketCreator;
 import org.gms.util.Pair;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.gms.extension.runtime.HostHooks;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -53,6 +51,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -78,7 +77,8 @@ public class HiredMerchant extends AbstractMapObject {
     private final long start;
     private String ownerName = "";
     private String description = "";
-    private final List<PlayerShopItem> items = new LinkedList<>();
+    private final List<PlayerShopItem> items = new ArrayList<>(16);
+    private boolean virtual;
     private final List<Pair<String, Byte>> messages = new LinkedList<>();
     private final List<SoldItem> sold = new LinkedList<>();
     private final AtomicBoolean open = new AtomicBoolean();
@@ -109,6 +109,8 @@ public class HiredMerchant extends AbstractMapObject {
     }
 
     public void setOwnerId(int ownerId) {
+        // 插件用独立的摊位编号替换模拟角色 ID；编号不能用于写入真实角色的寄存记录。
+        virtual = this.ownerId != ownerId || HostHooks.isArtificial(ownerId);
         this.ownerId = ownerId;
     }
 
@@ -128,7 +130,8 @@ public class HiredMerchant extends AbstractMapObject {
     private void broadcastToVisitors(Packet packet) {
         for (Visitor visitor : visitors) {
             if (visitor != null) {
-                visitor.chr.sendPacket(packet);
+                visitor.chr.sendPacket(packet instanceof PacketCreator.HiredMerchantUpdate update
+                        ? update.forVisitor(visitor.chr.getMeso()) : packet);
             }
         }
     }
@@ -253,47 +256,44 @@ public class HiredMerchant extends AbstractMapObject {
         }
     }
 
-    public void withdrawMesos(Character chr) {
-        if (isOwner(chr)) {
-            synchronized (items) {
-                if (ownerBanned || closing.get() || detached) return;
-                chr.withdrawMerchantMesos();
-            }
+    public boolean withdrawMesos(Character chr) {
+        synchronized (items) {
+            if (ownerBanned || closing.get() || detached || !isOwner(chr)) return false;
+            if (chr.withdrawMerchantMesos()) return true;
+            chr.sendPacket(PacketCreator.enableActions());
+            return false;
         }
     }
 
     public void takeItemBack(int slot, Character chr) {
         synchronized (items) {
-            if (ownerBanned || closing.get() || detached || !isOwner(chr)
+            if (ownerBanned || closing.get() || detached || isOpen() || !isOwner(chr)
                     || slot < 0 || slot >= items.size()) return;
             PlayerShopItem shopItem = items.get(slot);
-            if (shopItem.isExist()) {
-                if (shopItem.getBundles() > 0) {
-                    Item iitem = shopItem.getItem().copy();
-                    int totalQuantity = shopItem.getItem().getQuantity() * shopItem.getBundles();
-                    iitem.setQuantity((short) Math.min(totalQuantity, Short.MAX_VALUE));
-
-                    if (!Inventory.checkSpot(chr, iitem)) {
-                        chr.sendPacket(PacketCreator.serverNotice(1, "请在你的背包中空出一个位置再取回物品。"));
-                        chr.sendPacket(PacketCreator.enableActions());
-                        return;
-                    }
-
-                    InventoryManipulator.addFromDrop(chr.getClient(), iitem, true);
+            if (!shopItem.isExist() || shopItem.getBundles() <= 0) return;
+            Item item = shopItem.copyBundles(shopItem.getBundles());
+            short quantity = item.getQuantity();
+            try (var delivery = new MerchantDelivery(chr.getClient())) {
+                if (!delivery.prepare(List.of(item))) {
+                    chr.sendPacket(PacketCreator.serverNotice(1, "请在你的背包中空出一个位置再取回物品。"));
+                    chr.sendPacket(PacketCreator.enableActions());
+                    return;
                 }
-
-                removeFromSlot(slot);
-                chr.sendPacket(PacketCreator.updateHiredMerchant(this, chr));
-            }
-
-            if (GameConfig.getServerBoolean("use_enforce_merchant_save")) {
-                chr.saveCharToDB(false);
+                try (var storage = new MerchantStorage()) {
+                    storage.reduce(ownerId, shopItem.inventoryItemId, shopItem.getBundles(), (short) 0, item.getInventoryType().isEquip());
+                    storage.commit();
+                }
+                items.remove(slot);
+                delivery.deliver();
+                chr.sendPacket(PacketCreator.getShowItemGain(item.getItemId(), quantity));
+                chr.sendPacket(PacketCreator.removeShopItem(items.size(), slot));
+            } catch (SQLException e) {
+                log.error("Failed to return merchant item {} for {}", shopItem.inventoryItemId, ownerId, e);
+                chr.sendPacket(PacketCreator.enableActions());
+                return;
             }
         }
-    }
-
-    private static boolean canBuy(Client c, Item newItem) {    // thanks xiaokelvin (Conrad) for noticing a leaked test code here
-        return InventoryManipulator.checkSpace(c, newItem.getItemId(), newItem.getQuantity(), newItem.getOwner()) && InventoryManipulator.addFromDrop(c, newItem, false);
+        if (GameConfig.getServerBoolean("use_enforce_merchant_save")) chr.saveCharToDB(false);
     }
 
     private int getQuantityLeft(int itemid) {
@@ -310,94 +310,101 @@ public class HiredMerchant extends AbstractMapObject {
         }
     }
 
-    public void buy(Client c, int item, short quantity) {
+    public void buy(Client c, int slot, short quantity) {
+        Character buyer = c.getPlayer();
         synchronized (items) {
-            if (!isOpen() || quantity < 1 || item < 0 || item >= items.size()) {   // thanks xiaokelvin for pointing out slot check missing
+            if (!isOpen() || buyer.getHiredMerchant() != this || quantity < 1 || slot < 0 || slot >= items.size()) {
                 c.sendPacket(PacketCreator.enableActions());
                 return;
             }
-
-            PlayerShopItem pItem = items.get(item);
-            if (!pItem.isExist() || pItem.getBundles() < quantity) {
+            PlayerShopItem listing = items.get(slot);
+            if (!listing.isExist() || listing.getBundles() < quantity) {
+                c.sendPacket(PacketCreator.updateHiredMerchant(this, buyer));
                 c.sendPacket(PacketCreator.enableActions());
                 return;
             }
-
-            if ((long) pItem.getItem().getQuantity() * quantity > Short.MAX_VALUE) {
-                c.getPlayer().dropMessage(1, "单次购买数量过大，请分多次购买。");
-                c.sendPacket(PacketCreator.enableActions());
-                return;
-            }
-
-            Item newItem = pItem.getItem().copy();
-
-            newItem.setQuantity((short) ((pItem.getItem().getQuantity() * quantity)));
-            if (newItem.getInventoryType().equals(InventoryType.EQUIP) && newItem.getQuantity() > 1) {
-                c.sendPacket(PacketCreator.enableActions());
-                return;
-            }
-
-            KarmaManipulator.toggleKarmaFlagToUntradeable(newItem);
-
-            int price = (int) Math.min((float) pItem.getPrice() * quantity, Integer.MAX_VALUE);
-            if (c.getPlayer().getMeso() >= price) {
-                if (canBuy(c, newItem)) {
-                    c.getPlayer().gainMeso(-price, false);
-                    price -= Trade.getFee(price);  // thanks BHB for pointing out trade fees not applying here
-
-                    synchronized (sold) {
-                        sold.add(new SoldItem(c.getPlayer().getName(), pItem.getItem().getItemId(), newItem.getQuantity(), price));
-                    }
-
-                    pItem.setBundles((short) (pItem.getBundles() - quantity));
-                    if (pItem.getBundles() < 1) {
-                        pItem.setDoesExist(false);
-                    }
-
-                    if (GameConfig.getServerBoolean("use_announce_shop_item_sold")) {   // idea thanks to Vcoc
-                        announceItemSold(newItem, price, getQuantityLeft(pItem.getItem().getItemId()));
-                    }
-
-                    Character owner = Server.getInstance().getWorld(world).getPlayerStorage().getCharacterById(ownerId);
-                    if (owner != null) {
-                        ownerName = owner.getName();
-                        owner.addMerchantMesos(price);
-                    } else {
-                        try (Connection con = DatabaseConnection.getConnection()) {
-                            try (PreparedStatement ps = con.prepareStatement("UPDATE characters SET MerchantMesos = LEAST(CAST(MerchantMesos AS SIGNED) + ?, 2147483647) WHERE id = ?")) {
-                                ps.setInt(1, price);
-                                ps.setInt(2, ownerId);
-                                ps.executeUpdate();
-                            }
-                        } catch (Exception e) {
-                            e.printStackTrace();
-                        }
-                    }
-                } else {
-                    c.getPlayer().dropMessage(1, "你的背包已满。请在购买此物品前空出一个位置。");
+            synchronized (buyer) {
+                if (!sell(buyer, listing, quantity, false)) {
                     c.sendPacket(PacketCreator.enableActions());
                     return;
                 }
-            } else {
-                c.getPlayer().dropMessage(1, "你没有足够的金币来购买此物品。");
-                c.sendPacket(PacketCreator.enableActions());
-                return;
             }
-            try {
-                this.saveItems(false);
-            } catch (Exception e) {
-                e.printStackTrace();
+        }
+
+        // 进店时先持 visitorLock 再读货架；这里也遵循同一顺序。
+        visitorLock.lock();
+        try {
+            Packet update;
+            synchronized (items) {
+                update = PacketCreator.updateHiredMerchant(this, buyer);
             }
+            broadcastToVisitors(update);
+        } finally {
+            visitorLock.unlock();
         }
     }
 
-    private void announceItemSold(Item item, int mesos, int inStore) {
-        String qtyStr = (item.getQuantity() > 1) ? " x " + item.getQuantity() : "";
-
-        Character player = Server.getInstance().getWorld(world).getPlayerStorage().getCharacterById(ownerId);
-        if (player != null && player.isLoggedInWorld()) {
-            player.dropMessage(6, "[雇佣商店] 物品 '" + ItemInformationProvider.getInstance().getName(item.getItemId()) + "'" + qtyStr + " 已售出 " + mesos + " 金币。(剩余 " + inStore + " 件)");
+    private boolean sell(Character buyer, PlayerShopItem listing, short quantity, boolean bot) {
+        long total = (long) listing.getPrice() * quantity;
+        int count = listing.getItem().getQuantity() * quantity;
+        if (total <= 0 || total > Integer.MAX_VALUE || count > Short.MAX_VALUE) {
+            if (!bot) buyer.dropMessage(1, "单次购买数量过大，请分多次购买。");
+            return false;
         }
+        int price = (int) total;
+        int proceeds = price - Trade.getFee(price);
+        Item item = listing.getItem();
+        short remaining = (short) (listing.getBundles() - quantity);
+        if (!bot && buyer.getMeso() < price) {
+            buyer.dropMessage(1, "你没有足够的金币来购买此物品。");
+            return false;
+        }
+        Character owner = null;
+        try (var delivery = bot ? null : new MerchantDelivery(buyer.getClient())) {
+            if (!bot) {
+                Item purchase = listing.copyBundles(quantity);
+                KarmaManipulator.toggleKarmaFlagToUntradeable(purchase);
+                if (!delivery.prepare(List.of(purchase))) {
+                    buyer.dropMessage(1, "你的背包已满。请在购买此物品前空出一个位置。");
+                    return false;
+                }
+            }
+            try (var storage = virtual ? null : new MerchantStorage()) {
+                int balance = 0;
+                if (storage != null) {
+                    storage.reduce(ownerId, listing.inventoryItemId, listing.getBundles(), remaining, item.getInventoryType().isEquip());
+                    balance = storage.credit(ownerId, proceeds);
+                    owner = Server.getInstance().getWorld(world).getPlayerStorage().getCharacterById(ownerId);
+                }
+                if (bot) {
+                    if (storage != null) storage.commit();
+                } else if (!buyer.settleMerchantMeso(-price, storage)) {
+                    return false;
+                }
+                listing.setBundles(remaining);
+                listing.setDoesExist(remaining > 0);
+                if (owner != null) {
+                    ownerName = owner.getName();
+                    owner.syncMerchantMeso(balance);
+                }
+            }
+            synchronized (sold) {
+                sold.add(new SoldItem(buyer.getName(), item.getItemId(), (short) count, proceeds));
+            }
+            if (!bot) {
+                delivery.deliver();
+                buyer.updateSingleStat(Stat.MESO, buyer.getMeso());
+            }
+        } catch (SQLException e) {
+            log.error("Merchant sale failed: owner={}, key={}", ownerId, listing.inventoryItemId, e);
+            return false;
+        }
+        if (owner != null && owner.isLoggedInWorld() && GameConfig.getServerBoolean("use_announce_shop_item_sold")) {
+            String qty = count > 1 ? " x " + count : "";
+            owner.dropMessage(6, "[雇佣商店] 物品 '" + ItemInformationProvider.getInstance().getName(item.getItemId())
+                    + "'" + qty + " 已售出 " + proceeds + " 金币。(剩余 " + getQuantityLeft(item.getItemId()) + " 件)");
+        }
+        return true;
     }
 
     /** 与店主上架/取回操作共用客户端锁，再与购买串行停止营业。 */
@@ -443,13 +450,13 @@ public class HiredMerchant extends AbstractMapObject {
         Channel channelServer = server.getChannel(world, channel);
         boolean authoritative = worldServer != null && worldServer.isHiredMerchantRegistered(this);
         Character owner = worldServer == null ? null : worldServer.getPlayerStorage().getCharacterById(ownerId);
-        boolean returnToOwner = !ownerBanned && owner != null && owner.isLoggedInWorld() && this == owner.getHiredMerchant();
+        boolean returnToOwner = !virtual && !ownerBanned && owner != null && owner.isLoggedInWorld() && this == owner.getHiredMerchant();
         if (authoritative && !returnToOwner) {
             synchronized (items) {
                 open.set(false);
                 try {
-                    // 保存成功前保留注册和内存物品，失败后由定时收店重试。
-                    saveItems(true);
+                    // 商品已逐笔落库，收店只需开始计算寄存时间。
+                    startStorage();
                 } catch (SQLException | RuntimeException e) {
                     closing.set(false);
                     log.error(I18nUtil.getLogMessage("HiredMerchant.close.saveFailed", ownerId), e);
@@ -503,9 +510,9 @@ public class HiredMerchant extends AbstractMapObject {
         }
 
         Character player = worldServer.getPlayerStorage().getCharacterById(ownerId);
-        if (player != null) {
+        if (!virtual && player != null) {
             player.setHasMerchant(false);
-        } else {
+        } else if (!virtual) {
             try (Connection con = DatabaseConnection.getConnection();
                  PreparedStatement ps = con.prepareStatement("UPDATE characters SET HasMerchant = 0 WHERE id = ?", PreparedStatement.RETURN_GENERATED_KEYS)) {
                 ps.setInt(1, ownerId);
@@ -530,11 +537,7 @@ public class HiredMerchant extends AbstractMapObject {
     }
 
     private void closeOwnerMerchantAfterClaim(Character chr) {
-        this.closeShop(chr.getClient(), false);
-        chr.setHasMerchant(false);
-    }
-
-    private void closeShop(Client c, boolean timeout) {
+        Client c = chr.getClient();
         map.removeMapObject(this);
         map.broadcastMessage(PacketCreator.removeHiredMerchantBox(ownerId));
         c.getChannelServer().removeHiredMerchant(ownerId, this);
@@ -542,55 +545,38 @@ public class HiredMerchant extends AbstractMapObject {
         this.removeAllVisitors(false);
         this.removeOwner(c.getPlayer());
 
-        try {
-            List<PlayerShopItem> copyItems = getItems();
-            if (check(c.getPlayer(), copyItems) && !timeout) {
-                for (PlayerShopItem mpsi : copyItems) {
-                    if (mpsi.isExist()) {
-                        if (mpsi.getItem().getInventoryType().equals(InventoryType.EQUIP)) {
-                            InventoryManipulator.addFromDrop(c, mpsi.getItem(), false);
-                        } else {
-                            InventoryManipulator.addById(c, mpsi.getItem().getItemId(), (short) Math.min((long) mpsi.getBundles() * mpsi.getItem().getQuantity(), Short.MAX_VALUE), mpsi.getItem().getOwner(), -1, mpsi.getItem().getFlag(), mpsi.getItem().getExpiration());
-                        }
+        synchronized (items) {
+            List<Item> returns = new ArrayList<>(items.size());
+            var stock = new HashMap<Long, Short>(items.size());
+            for (PlayerShopItem listing : items) {
+                if (listing.isExist() && listing.getBundles() > 0) {
+                    returns.add(listing.copyBundles(listing.getBundles()));
+                    stock.put(listing.inventoryItemId, listing.getBundles());
+                }
+            }
+            try (var delivery = new MerchantDelivery(c)) {
+                if (!returns.isEmpty() && delivery.prepare(returns)) {
+                    try (var storage = new MerchantStorage()) {
+                        storage.verifyStock(ownerId, stock);
+                        storage.clearItems(ownerId);
+                        storage.touch(ownerId);
+                        storage.commit();
                     }
+                    delivery.deliver();
+                } else {
+                    startStorage();
                 }
-
-                synchronized (items) {
-                    items.clear();
-                }
+            } catch (SQLException e) {
+                // 上架时已持久化，删除失败就留在弗雷德里克处，不能再次发货。
+                log.error("Failed to return merchandise for {}", ownerId, e);
+                chr.dropMessage(1, "请到弗雷德里克处取回寄存物品。");
             }
-
-            try {
-                this.saveItems(timeout);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-
-            // thanks Rohenn for noticing a possible dupe scenario on closing shop
-            Character player = c.getWorldServer().getPlayerStorage().getCharacterById(ownerId);
-            if (player != null) {
-                player.setHasMerchant(false);
-            } else {
-                try (Connection con = DatabaseConnection.getConnection();
-                     PreparedStatement ps = con.prepareStatement("UPDATE characters SET HasMerchant = 0 WHERE id = ?", PreparedStatement.RETURN_GENERATED_KEYS)) {
-                    ps.setInt(1, ownerId);
-                    ps.executeUpdate();
-                }
-            }
-
-            if (GameConfig.getServerBoolean("use_enforce_merchant_save")) {
-                c.getPlayer().saveCharToDB(false);
-            }
-
-            synchronized (items) {
-                items.clear();
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+            items.clear();
+            detached = true;
         }
-
+        chr.setHasMerchant(false);
         Server.getInstance().getWorld(world).unregisterHiredMerchant(this);
-        detached = true;
+        if (GameConfig.getServerBoolean("use_enforce_merchant_save")) chr.saveCharToDB(false);
     }
 
     public synchronized void visitShop(Character chr) {
@@ -625,13 +611,6 @@ public class HiredMerchant extends AbstractMapObject {
 
     public String getOwner() {
         return ownerName;
-    }
-
-    public void clearItems() {
-        synchronized (items) {
-            if (ownerBanned || closing.get() || detached) return;
-            items.clear();
-        }
     }
 
     public int getOwnerId() {
@@ -677,10 +656,19 @@ public class HiredMerchant extends AbstractMapObject {
 
     public boolean addItem(PlayerShopItem item) {
         synchronized (items) {
-            if (ownerBanned || closing.get() || detached || items.size() >= 16) {
+            if (ownerBanned || closing.get() || detached || isOpen() || items.size() >= 16) {
                 return false;
             }
-
+            if (!virtual) {
+                try (var storage = new MerchantStorage()) {
+                    long key = storage.list(ownerId, item.getItem(), item.getBundles());
+                    storage.commit();
+                    item.inventoryItemId = key;
+                } catch (SQLException e) {
+                    log.error("Failed to list merchant item for {}", ownerId, e);
+                    return false;
+                }
+            }
             items.add(item);
             return true;
         }
@@ -689,27 +677,7 @@ public class HiredMerchant extends AbstractMapObject {
     public void clearInexistentItems() {
         synchronized (items) {
             if (ownerBanned || closing.get() || detached) return;
-            for (int i = items.size() - 1; i >= 0; i--) {
-                if (!items.get(i).isExist()) {
-                    items.remove(i);
-                }
-            }
-
-            try {
-                this.saveItems(false);
-            } catch (SQLException ex) {
-                ex.printStackTrace();
-            }
-        }
-    }
-
-    private void removeFromSlot(int slot) {
-        items.remove(slot);
-
-        try {
-            this.saveItems(false);
-        } catch (SQLException ex) {
-            ex.printStackTrace();
+            items.removeIf(item -> !item.isExist());
         }
     }
 
@@ -740,22 +708,7 @@ public class HiredMerchant extends AbstractMapObject {
             return true;
         }
         // 查库不持 items 锁：避免购买/上架被开店与换图路径阻塞。
-        boolean banned;
-        try (Connection con = DatabaseConnection.getConnection();
-             PreparedStatement ps = con.prepareStatement("SELECT a.banned, a.tempban > CURRENT_TIMESTAMP AS temporarily_banned FROM accounts a JOIN characters c ON c.accountid = a.id WHERE c.id = ?")) {
-            ps.setInt(1, ownerId);
-            try (ResultSet rs = ps.executeQuery()) {
-                // 查不到角色记录说明店主不是真实角色（如人造/机器人商店），不能按封禁处理，
-                // 否则这类商店会被 setOpen 判为封禁而全部收店。封禁判定只在记录存在时生效。
-                banned = rs.next() && (rs.getInt("banned") == 1 || rs.getBoolean("temporarily_banned"));
-            }
-        } catch (SQLException | RuntimeException e) {
-            // 无法确定封禁状态时按封禁处理（fail-closed）：调用方会据此收店并注销注册，
-            // 若不注销该店会滞留在 world 注册表，导致店主此后永远无法再开店。
-            log.error(I18nUtil.getLogMessage("HiredMerchant.open.checkFailed", ownerId), e);
-            banned = true;
-        }
-
+        boolean banned = !virtual && isOwnerBanned();
         synchronized (items) {
             if (ownerBanned || closing.get() || detached) return false;
             if (banned) {
@@ -769,12 +722,27 @@ public class HiredMerchant extends AbstractMapObject {
         }
     }
 
+    private boolean isOwnerBanned() {
+        try (Connection con = DatabaseConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement("SELECT a.banned, a.tempban > CURRENT_TIMESTAMP AS temporarily_banned FROM accounts a JOIN characters c ON c.accountid = a.id WHERE c.id = ?")) {
+            ps.setInt(1, ownerId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && (rs.getInt("banned") == 1 || rs.getBoolean("temporarily_banned"));
+            }
+        } catch (SQLException | RuntimeException e) {
+            // 无法确定封禁状态时按封禁处理（fail-closed）：调用方会据此收店并注销注册，
+            // 若不注销该店会滞留在 world 注册表，导致店主此后永远无法再开店。
+            log.error(I18nUtil.getLogMessage("HiredMerchant.open.checkFailed", ownerId), e);
+            return true;
+        }
+    }
+
     public int getItemId() {
         return itemId;
     }
 
     public boolean isOwner(Character chr) {
-        return chr.getId() == ownerId;
+        return !virtual && chr.getId() == ownerId;
     }
 
     public void sendMessage(Character chr, String msg) {
@@ -807,45 +775,12 @@ public class HiredMerchant extends AbstractMapObject {
         return list;
     }
 
-    public void saveItems(boolean shutdown) throws SQLException {
-        synchronized (items) {
-            if (detached) return;
-            List<Pair<Item, InventoryType>> itemsWithType = new ArrayList<>();
-            List<Short> bundles = new ArrayList<>();
-
-            for (PlayerShopItem pItems : getItems()) {
-                Item newItem = pItems.getItem();
-                short newBundle = pItems.getBundles();
-
-                if (shutdown) { //is "shutdown" really necessary?
-                    newItem.setQuantity(pItems.getItem().getQuantity());
-                } else {
-                    newItem.setQuantity(pItems.getItem().getQuantity());
-                }
-                if (newBundle > 0) {
-                    itemsWithType.add(new Pair<>(newItem, newItem.getInventoryType()));
-                    bundles.add(newBundle);
-                }
-            }
-
-            try (Connection con = DatabaseConnection.getConnection()) {
-                ItemFactory.MERCHANT.saveItems(itemsWithType, bundles, this.ownerId, con);
-            }
-
-            FredrickProcessor.insertFredrickLog(this.ownerId);
+    private void startStorage() throws SQLException {
+        if (virtual) return;
+        try (var storage = new MerchantStorage()) {
+            storage.touch(ownerId);
+            storage.commit();
         }
-    }
-
-    private static boolean check(Character chr, List<PlayerShopItem> items) {
-        List<Pair<Item, InventoryType>> li = new ArrayList<>();
-        for (PlayerShopItem item : items) {
-            Item it = item.getItem().copy();
-            it.setQuantity((short) (it.getQuantity() * item.getBundles()));
-
-            li.add(new Pair<>(it, it.getInventoryType()));
-        }
-
-        return Inventory.checkSpotsAndOwnership(chr, li);
     }
 
     public int getChannel() {
@@ -923,56 +858,9 @@ public class HiredMerchant extends AbstractMapObject {
      */
     public void botBuy(Character bot, PlayerShopItem shopItem, short quantity) {
         synchronized (items) {
-            Item item = shopItem.getItem().copy();
-            int price = (int) Math.min((float) shopItem.getPrice() * quantity, Integer.MAX_VALUE);
-            price -= Trade.getFee(price);
-
-            synchronized (sold) {
-                sold.add(new SoldItem(bot.getName(), shopItem.getItem().getItemId(), item.getQuantity(), price));
-            }
-
-            shopItem.setBundles((short) (shopItem.getBundles() - quantity));
-            if (shopItem.getBundles() < 1) {
-                shopItem.setDoesExist(false);
-            }
-
-            if (GameConfig.getServerBoolean("use_announce_shop_item_sold")) {
-                announceItemSold(item, price, getQuantityLeft(shopItem.getItem().getItemId()));
-            }
-
-            // Resolve by id: ownerName is mutable (setOwnerName) and could otherwise
-            // credit a different character that happens to share the name.
-            Character owner = Server.getInstance().getWorld(world).getPlayerStorage().getCharacterById(ownerId);
-            if (owner != null && !HostHooks.isArtificial(owner)) {
-                owner.addMerchantMesos(price);
-            } else {
-                try (Connection con = DatabaseConnection.getConnection()) {
-                    long merchantMesos = 0;
-                    try (PreparedStatement ps = con.prepareStatement("SELECT MerchantMesos FROM characters WHERE id = ?")) {
-                        ps.setInt(1, ownerId);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            if (rs.next()) {
-                                merchantMesos = rs.getInt(1);
-                            }
-                        }
-                    }
-                    merchantMesos += price;
-                    try (PreparedStatement ps = con.prepareStatement(
-                            "UPDATE characters SET MerchantMesos = ? WHERE id = ?")) {
-                        ps.setInt(1, (int) Math.min(merchantMesos, Integer.MAX_VALUE));
-                        ps.setInt(2, ownerId);
-                        ps.executeUpdate();
-                    }
-                } catch (SQLException e) {
-                    log.error(I18nUtil.getLogMessage("HiredMerchant.botBuy.error1", ownerName), e);
-                }
-            }
-
-            try {
-                saveItems(false);
-            } catch (SQLException e) {
-                log.error(I18nUtil.getLogMessage("HiredMerchant.botBuy.error1", ownerName), e);
-            }
+            if (!isOpen() || !items.contains(shopItem) || !shopItem.isExist()
+                    || quantity <= 0 || quantity > shopItem.getBundles()) return;
+            sell(bot, shopItem, quantity, true);
         }
     }
 
