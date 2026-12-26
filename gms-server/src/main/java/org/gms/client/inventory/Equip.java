@@ -406,7 +406,7 @@ public class Equip extends Item {
             }
         }
     }
-    private void improveDefaultStats(List<Pair<StatUpgrade, Integer>> stats) {
+    private void improveDefaultStats(List<Pair<StatUpgrade, Integer>> stats, boolean allowSpeedAndJump) {
         // 基础属性(STR/DEX/INT/LUK)只随机提升其中一个
         List<StatUpgrade> baseCandidates = new ArrayList<>();
         if (dex > 0) {
@@ -449,10 +449,10 @@ public class Equip extends Item {
         if (acc > 0) {
             getUnitStatUpgrade(stats, StatUpgrade.incACC, acc, false);
         }
-        if (speed > 0) {
+        if (allowSpeedAndJump && speed > 0) {
             getUnitStatUpgrade(stats, StatUpgrade.incSpeed, speed, false);
         }
-        if (jump > 0) {
+        if (allowSpeedAndJump && jump > 0) {
             getUnitStatUpgrade(stats, StatUpgrade.incJump, jump, false);
         }
     }
@@ -626,24 +626,29 @@ public class Equip extends Item {
     private void gainLevel(Client c) {
         List<Pair<StatUpgrade, Integer>> stats = new LinkedList<>(); // 初始化属性升级列表
         int equipLevel = ii.getEquipLevelReq(getItemId()); // 获取装备要求等级
+        boolean allowSpeedAndJump = GameConfig.getServerObject("use_equipment_level_up_speed_jump", true);
 
         if (isElemental) {// 如果是元素装备，从配置中获取元素属性升级列表
             List<Pair<String, Integer>> elementalStats = ii.getItemLevelupStats(getItemId(), itemLevel);
             for (Pair<String, Integer> p : elementalStats) {
-                if (p.getRight() > 0) { // 只有增加值大于0时才添加到列表
-                    stats.add(new Pair<>(StatUpgrade.valueOf(p.getLeft()), p.getRight()));
+                if (p.getRight() <= 0) {
+                    continue;
+                }
+                StatUpgrade type = StatUpgrade.valueOf(p.getLeft());
+                if (allowSpeedAndJump || (type != StatUpgrade.incSpeed && type != StatUpgrade.incJump)) {
+                    stats.add(new Pair<>(type, p.getRight()));
                 }
             }
         }
 
         if (stats.isEmpty()) {// 如果属性列表为空，则生成默认属性升级列表
             isUpgradeable = false; // 标记装备不可升级
-            improveDefaultStats(stats); // 生成默认属性升级列表
+            improveDefaultStats(stats, allowSpeedAndJump);
         }
         UpgradeSlotProcessing(stats,equipLevel);    // 砸卷次数和减少金锤子次数判断
         if (isUpgradeable && stats.isEmpty()) {// 如果装备仍可升级且属性列表为空，则继续生成属性升级列表
             while (stats.isEmpty()) {
-                improveDefaultStats(stats);// 生成默认属性升级列表
+                improveDefaultStats(stats, allowSpeedAndJump);
                 UpgradeSlotProcessing(stats,equipLevel);// 砸卷次数和减少金锤子次数判断
             }
         }
