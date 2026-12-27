@@ -5,6 +5,7 @@ import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.client.status.MonsterStatusEffect;
 import org.gms.constants.id.MapId;
+import org.gms.extension.event.MonsterAttackEvent;
 import org.gms.extension.runtime.HostHooks;
 import org.gms.manager.ServerManager;
 import org.gms.net.opcodes.SendOpcode;
@@ -272,6 +273,32 @@ class MonsterHitReactionTest {
         int stance = movementType == 1 ? 13 : 5;
         assertEquals(stance, mob.getStance());
         assertEquals(stance, movement().getBytes()[29] & 0xff);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"24,0,false", "29,2,true"})
+    void onlyAcceptedControllerAttacksPublishTheirOriginalPosition(int action, int index, boolean left) {
+        mob = spy(mob);
+        when(client.getPlayer()).thenReturn(controller);
+        when(map.getMapObject(123)).thenReturn(mob);
+        doReturn(-1, 1).when(mob).canUseAttack(index, false);
+        MoveLifeHandler handler = new MoveLifeHandler();
+        try (var hooks = mockStatic(HostHooks.class)) {
+            handler.handlePacket(walkingPacket(), client);
+            handler.handlePacket(movementPacket(action, 0, 0, 0), client);
+            when(client.getPlayer()).thenReturn(attacker);
+            when(attacker.getId()).thenReturn(17);
+            handler.handlePacket(movementPacket(action, 0, 0, 0), client);
+            hooks.verifyNoInteractions();
+            verify(mob, times(1)).canUseAttack(index, false);
+
+            when(client.getPlayer()).thenReturn(controller);
+            mob.setPosition(new Point(55, -21));
+            handler.handlePacket(movementPacket(action, 0, 0, 0), client);
+            hooks.verify(() -> HostHooks.publish(new MonsterAttackEvent(map, mob, index, left, 55, -21)));
+            hooks.verifyNoMoreInteractions();
+            assertEquals(new Point(120, -20), mob.getPosition());
+        }
     }
 
     @Test

@@ -24,6 +24,8 @@ package org.gms.net.server.channel.handlers;
 import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.config.GameConfig;
+import org.gms.extension.event.MonsterAttackEvent;
+import org.gms.extension.runtime.HostHooks;
 import org.gms.net.packet.InPacket;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,7 +70,7 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
         }
 
         Monster monster = (Monster) mmo;
-        List<Character> banishPlayers;
+        Runnable afterMove;
         // A headless hit and a controller's in-flight move must not overwrite each other.
         monster.lockMonster();
         try {
@@ -76,19 +78,18 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
             if (!monster.isAlive() || monster.getMap() != map || map.getMapObject(objectid) != monster) {
                 return;
             }
-            banishPlayers = handleMovement(p, c, player, map, monster, moveid);
+            afterMove = handleMovement(p, c, player, map, monster, moveid);
         } finally {
             monster.unlockMonster();
         }
-        if (banishPlayers != null) {
-            for (Character chr : banishPlayers) {
-                chr.changeMapBanish(monster.getBanish().getMap(), monster.getBanish().getPortal(), monster.getBanish().getMsg());
-            }
+        // A listener can acquire map or character locks. Always release the monster first.
+        if (afterMove != null) {
+            afterMove.run();
         }
     }
 
-    private List<Character> handleMovement(InPacket p, Client c, Character player, MapleMap map,
-                                            Monster monster, short moveid) {
+    private Runnable handleMovement(InPacket p, Client c, Character player, MapleMap map,
+                                    Monster monster, short moveid) {
         boolean hitReaction = monster.isHitReactionActive();
         int objectid = monster.getObjectId();
         List<Character> banishPlayers = null;
@@ -103,12 +104,15 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
         // The wire activity includes the facing bit, so each action spans two values.
         boolean isAttack = rawActivity >= 24 && rawActivity <= 41;
         boolean isSkill = rawActivity >= 42 && rawActivity <= 59;
-        MobSkill cast = null;
-        if (isSkill && monster.hasSkill(skillId, skillLv)) {
+        // Both canUseAttack and canUseSkill can spend MP before the movement acknowledgement.
+        if (isAttack || isSkill) {
             Character controller = monster.getController();
             if (controller == null || controller.getId() != player.getId()) {
                 return null;
             }
+        }
+        MobSkill cast = null;
+        if (isSkill && monster.hasSkill(skillId, skillLv)) {
             MobSkillType type = MobSkillType.from(skillId).orElseThrow();
             MobSkill requested = MobSkillFactory.getMobSkillOrThrow(type, skillLv);
             if (monster.canUseSkill(requested, true)) {
@@ -133,7 +137,7 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
                 banishPlayers = new LinkedList<>();
                 cast.applyEffect(player, monster, true, banishPlayers);
             }
-        } else if (isSkill || monster.canUseAttack((rawActivity - 24) / 2, false) < 1) {
+        } else if (!isAttack || monster.canUseAttack((rawActivity - 24) / 2, false) < 1) {
             // Keep the movement without replaying a rejected cast's animation and sound.
             rawActivity = -1;
             pOption = 0;
@@ -195,9 +199,22 @@ public final class MoveLifeHandler extends AbstractMovementPacketHandler {
                     rawActivity, useSkillId, useSkillLevel, pOption, startPos, p, movementDataLength), serverStartPos);
             //updatePosition(res, monster, -2); //does this need to be done after the packet is broadcast?
             map.moveMonster(monster, monster.getPosition());
+            if (isAttack && rawActivity >= 24) {
+                var attack = new MonsterAttackEvent(map, monster, (rawActivity - 24) / 2,
+                        (rawActivity & 1) != 0, serverStartPos.x, serverStartPos.y);
+                return () -> HostHooks.publish(attack);
+            }
         } catch (EmptyMovementException e) {
         }
 
-        return banishPlayers;
+        if (banishPlayers == null || banishPlayers.isEmpty()) {
+            return null;
+        }
+        List<Character> targets = banishPlayers;
+        return () -> {
+            for (Character chr : targets) {
+                chr.changeMapBanish(monster.getBanish().getMap(), monster.getBanish().getPortal(), monster.getBanish().getMsg());
+            }
+        };
     }
 }
