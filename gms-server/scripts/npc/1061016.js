@@ -1,4 +1,7 @@
 var status = -1;
+var leatherId = 4001261;
+var leatherCost = 1;
+var costText = "#r" + leatherCost + " #z" + leatherId + "##k";
 var itemids = Array(2040728, 2040729, 2040730, 2040731, 2040732, 2040733, 2040734, 2040735, 2040736, 2040737, 2040738, 2040739);
 
 function start() {
@@ -12,22 +15,26 @@ function action(mode, type, selection) {
     }
     status++;
     if (status == 0) {
-        cm.sendSimple("Hello, #h0#. I can exchange your Balrog Leathers.\r\n\r\n#r#L1#Redeem items#l#k");
+        cm.sendSimple("Hello, #h0#. You can trade " + costText + " for 1 Balrog scroll.\r\n\r\n#b#L1#View scrolls#l#k");
     } else if (status == 1) {
-        var selStr = "Well, okay. These are what you can redeem...\r\n\r\n#b";
+        var selStr = "Each scroll costs " + costText + ". Click a scroll to trade.\r\n\r\n#b";
         for (var i = 0; i < itemids.length; i++) {
-            selStr += "#L" + i + "##i" + itemids[i] + "##z" + itemids[i] + "##l\r\n";
+            selStr += "#L" + i + "##i" + itemids[i] + "##z" + itemids[i] + "# x1 (cost: " + leatherCost + " piece)#l\r\n";
         }
         cm.sendSimple(selStr);
     } else if (status == 2) {
-        if (!cm.canHold(itemids[selection], 1)) {
-            cm.sendOk("Please make room");
-        } else if (!cm.haveItemWithId(4001261)) {
-            cm.sendOk("You don't have enough leathers.");
+        var scrollId = itemids[selection];
+        var scrollText = "1 #b#z" + scrollId + "##k";
+        var requirement = scrollText + " costs " + costText + ".";
+        var owned = cm.getItemQuantity(leatherId);
+        if (!cm.canHold(scrollId, 1)) {
+            cm.sendOk("Please free up 1 slot in your Use inventory.\r\n" + requirement);
+        } else if (owned < leatherCost) {
+            cm.sendOk(requirement + "\r\nYou have " + owned + " and need #r" + (leatherCost - owned) + " more#k.");
         } else {
-            cm.gainItem(4001261, -1);
-            cm.gainItem(itemids[selection], 1);
-            cm.sendOk("Thank you for your redemption");
+            cm.gainItem(leatherId, -leatherCost);
+            cm.gainItem(scrollId, 1);
+            cm.sendOk("You traded " + costText + " for " + scrollText + ".");
         }
         cm.dispose();
     }
