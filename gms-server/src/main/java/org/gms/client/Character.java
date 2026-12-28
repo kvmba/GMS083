@@ -2170,20 +2170,19 @@ public class Character extends AbstractCharacterObject {
             }
 
             // canBePickedBy 读/写 owner 字段,必须持 itemLock
+            boolean shareMesos;
             mapitem.lockItem();
             try {
-                if (!mapitem.canBePickedBy(this)) {
+                if (!mapitem.canBePickedBy(this) || (mapitem.isOwnerOnlyMeso() && !canHoldMeso(mapitem.getMeso()))) {
                     enableActions();
                     return;
                 }
+                shareMesos = mapitem.getMeso() > 0 && !mapitem.isOwnerOnlyMeso() && !mapitem.isPickedUp();
             } finally {
                 mapitem.unlockItem();
             }
 
-            List<Character> mpcs = new LinkedList<>();
-            if (mapitem.getMeso() > 0 && !mapitem.isPickedUp()) {
-                mpcs = getPartyMembersOnSameMap();
-            }
+            List<Character> mpcs = shareMesos ? getPartyMembersOnSameMap() : List.of();
 
             ScriptedItem itemScript = null;
             mapitem.lockItem();

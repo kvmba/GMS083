@@ -234,7 +234,7 @@ public abstract class AbstractDealDamageHandler extends AbstractPacketHandler {
 
                         mapitem.lockItem();
                         try {
-                            if (mapitem.isPickedUp()) {
+                            if (mapitem.isPickedUp() || mapitem.isOwnerOnlyMeso()) {
                                 return;
                             }
                             TimerManager.getInstance().schedule(() -> {

@@ -1165,7 +1165,7 @@ public class MapleMap {
         for (MapItem mdrop : getDroppedItems()) {
             mdrop.lockItem();
             try {
-                if (mdrop.isPickedUp()) {
+                if (mdrop.isPickedUp() || mdrop.isOwnerOnlyMeso()) {
                     continue;
                 }
 
@@ -2461,12 +2461,25 @@ public class MapleMap {
             final Item item,
             Point pos
     ) {
+        return spawnOwnerOnlyDrop(dropper, owner, item, 0, pos);
+    }
+
+    public final MapItem spawnOwnerOnlyMesoDrop(MapObject dropper, Character owner, int mesos, Point pos) {
+        if (mesos <= 0) {
+            throw new IllegalArgumentException("Mesos must be positive");
+        }
+        return spawnOwnerOnlyDrop(dropper, owner, null, mesos, pos);
+    }
+
+    private MapItem spawnOwnerOnlyDrop(MapObject dropper, Character owner, Item item, int mesos, Point pos) {
         if (FieldLimit.DROP_LIMIT.check(this.getFieldLimit())) {
             return null;
         }
 
         final Point droppos = calcDropPos(pos, pos);
-        final MapItem mdrop = new MapItem(item, droppos, dropper, owner, owner.getClient(), (byte) 0, true);
+        final MapItem mdrop = mesos > 0
+                ? new MapItem(mesos, droppos, dropper, owner, owner.getClient(), (byte) 0, true)
+                : new MapItem(item, droppos, dropper, owner, owner.getClient(), (byte) 0, true);
         mdrop.setDropTime(Server.getInstance().getCurrentTime());
         mdrop.lockItem();
         try {
@@ -2490,8 +2503,13 @@ public class MapleMap {
             if (getMapObject(mdrop.getObjectId()) != mdrop) {
                 return null;
             }
-            log.warn("Owner-only item {} spawned but one viewer notification failed",
-                    item.getItemId(), e);
+            log.warn("Owner-only drop {} spawned but one viewer notification failed", mdrop.getItemId(), e);
+        }
+
+        // Meso bags use the same single, ranged spawn as spawnMesoDrop.
+        if (mesos > 0) {
+            instantiateItemDrop(mdrop);
+            return mdrop;
         }
 
         mdrop.lockItem();

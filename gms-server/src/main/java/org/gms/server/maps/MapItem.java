@@ -154,7 +154,7 @@ public class MapItem extends AbstractMapObject {
     }
 
     public final boolean hasClientsideOwnership(Character player) {
-        return this.character_ownerid == player.getId() || this.party_ownerid == player.getPartyId()
+        return character_ownerid == player.getId() || (!isOwnerOnlyMeso() && party_ownerid == player.getPartyId())
                 || (!permanentOwner && hasExpiredOwnershipTime());
     }
 
@@ -176,6 +176,9 @@ public class MapItem extends AbstractMapObject {
      * 会出现字段撕裂。所有调用方已调整为先加锁再调用。
      */
     public final boolean canBePickedBy(Character chr) {
+        if (isOwnerOnlyMeso()) {
+            return character_ownerid == chr.getId();
+        }
         if (character_ownerid <= 0 || isFFADrop()) {
             return true;
         }
@@ -202,7 +205,7 @@ public class MapItem extends AbstractMapObject {
     /**
      * 标记本掉落物为"永久归属"。置位后 {@link #hasClientsideOwnership} /
      * {@link #isFFADrop} / {@link #canBePickedBy} 不再因归属超时而放开拾取，
-     * 即只有 owner 本人(或其队伍)能捡。
+     * 金币仅限本人拾取，物品仍可由队友拾取。
      *
      * <p><b>并发约束:</b>与 {@link #setPartyOwnerIdLocked(int)} 相同 ——
      * {@code permanentOwner} 被上述几个方法读取,调用方必须已持有
@@ -230,6 +233,11 @@ public class MapItem extends AbstractMapObject {
 
     public final boolean isPermanentOwner() {
         return permanentOwner;
+    }
+
+    /** Call while holding the item lock. A designated meso payment never belongs to a party. */
+    public final boolean isOwnerOnlyMeso() {
+        return meso > 0 && permanentOwner;
     }
 
     public final Client getOwnerClient() {

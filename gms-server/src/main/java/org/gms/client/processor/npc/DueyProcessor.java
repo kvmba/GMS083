@@ -58,6 +58,7 @@ import java.util.*;
  */
 public class DueyProcessor {
     private static final Logger log = LoggerFactory.getLogger(DueyProcessor.class);
+    private static final int DELIVERY_FEE = 5_000;
 
     public enum Actions {
         TOSERVER_RECV_ITEM(0x00),
@@ -203,9 +204,10 @@ public class DueyProcessor {
         return packages;
     }
 
-    private static int createPackage(int mesos, String message, String sender, int toCid, boolean quick) {
+    private static int createPackage(int mesos, String message, String sender, int toCid, boolean quick, boolean withItem) {
         try (Connection con = DatabaseConnection.getConnection();
-             PreparedStatement ps = con.prepareStatement("INSERT INTO `dueypackages` (ReceiverId, SenderName, Mesos, TimeStamp, Message, Type, Checked) VALUES (?, ?, ?, ?, ?, ?, 1)", Statement.RETURN_GENERATED_KEYS)) {
+             PreparedStatement ps = con.prepareStatement("INSERT INTO `dueypackages` (ReceiverId, SenderName, Mesos, TimeStamp, Message, Type, Checked) VALUES (?, ?, ?, ?, ?, ?, 1)",
+                     withItem ? Statement.RETURN_GENERATED_KEYS : Statement.NO_GENERATED_KEYS)) {
             ps.setInt(1, toCid);
             ps.setString(2, sender);
             ps.setInt(3, mesos);
@@ -219,6 +221,10 @@ public class DueyProcessor {
                 return -1;
             }
 
+            // No generated ID is needed for a meso-only payment. Zero denotes success without an ID.
+            if (!withItem) {
+                return 0;
+            }
             final int packageId;
             try (ResultSet rs = ps.getGeneratedKeys()) {
                 if (rs.next()) {
@@ -315,7 +321,7 @@ public class DueyProcessor {
                     return;
                 }
                 if (!quick) {
-                    fee += 5000;
+                    fee += DELIVERY_FEE;
                 } else if (!c.getPlayer().haveItem(ItemId.QUICK_DELIVERY_TICKET)) {
                     AutobanFactory.PACKET_EDIT.alert(c.getPlayer(), c.getPlayer().getName() + " tried to packet edit with Quick Delivery on duey.");
                     log.warn("Chr {} tried to use duey with Quick Delivery without a ticket, mesos {} and amount {}", c.getPlayer().getName(), sendMesos, amount);
@@ -366,7 +372,7 @@ public class DueyProcessor {
                     InventoryManipulator.removeById(c, InventoryType.CASH, ItemId.QUICK_DELIVERY_TICKET, (short) 1, false, false);
                 }
 
-                int packageId = createPackage(sendMesos, sendMessage, c.getPlayer().getName(), recipientCid, quick);
+                int packageId = createPackage(sendMesos, sendMessage, c.getPlayer().getName(), recipientCid, quick, invTypeId > 0);
                 if (packageId == -1) {
                     c.sendPacket(PacketCreator.sendDueyMSG(DueyProcessor.Actions.TOCLIENT_SEND_ENABLE_ACTIONS.getCode()));
                     return;
@@ -448,13 +454,13 @@ public class DueyProcessor {
                 return;
             }
 
+            if (!c.getPlayer().canHoldMeso(dp.getMesos())) {
+                c.sendPacket(PacketCreator.sendDueyMSG(Actions.TOCLIENT_RECV_UNKNOWN_ERROR.getCode()));
+                return;
+            }
+
             Item dpItem = dp.getItem();
             if (dpItem != null) {
-                if (!c.getPlayer().canHoldMeso(dp.getMesos())) {
-                    c.sendPacket(PacketCreator.sendDueyMSG(Actions.TOCLIENT_RECV_UNKNOWN_ERROR.getCode()));
-                    return;
-                }
-
                 if (!InventoryManipulator.checkSpace(c, dpItem.getItemId(), dpItem.getQuantity(), dpItem.getOwner())) {
                     int itemid = dpItem.getItemId();
                     if (ItemInformationProvider.getInstance().isPickupRestricted(itemid) && c.getPlayer().getInventory(ItemConstants.getInventoryType(itemid)).findById(itemid) != null) {
@@ -507,10 +513,26 @@ public class DueyProcessor {
     }
 
     public static void dueyCreatePackage(Item item, int mesos, String sender, int recipientCid) {
-        int packageId = createPackage(mesos, null, sender, recipientCid, false);
+        int packageId = createPackage(mesos, null, sender, recipientCid, false, true);
         if (packageId != -1) {
             insertPackageItem(packageId, item);
         }
+    }
+
+    /** Server-funded payment. The recipient bears the normal trade tax and delivery fee. */
+    public static boolean sendMesoPayment(Character sender, int recipientId, int grossMesos) {
+        int net = grossMesos - Trade.getFee(grossMesos) - DELIVERY_FEE;
+        if (grossMesos <= 0 || net <= 0) {
+            throw new IllegalArgumentException("Payment must cover the delivery fees");
+        }
+        if (createPackage(net, null, sender.getName(), recipientId, false, false) == -1) {
+            return false;
+        }
+        Character recipient = sender.getWorldServer().getPlayerStorage().getCharacterById(recipientId);
+        if (recipient != null && recipient.isLoggedInWorld()) {
+            showDueyNotification(recipient.getClient(), recipient);
+        }
+        return true;
     }
 
     public static void runDueyExpireSchedule() {

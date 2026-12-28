@@ -79,6 +79,8 @@ public class Trade {
     private final List<Item> items = new ArrayList<>();
     private List<Item> exchangeItems;
     private int meso = 0;
+    // setMesoBot quotes virtual funds. Only amounts actually taken from a wallet can be refunded.
+    private int debitedMeso;
     private int exchangeMeso;
     private final AtomicBoolean locked = new AtomicBoolean(false);
     private final Character chr;
@@ -125,6 +127,7 @@ public class Trade {
         boolean show = GameConfig.getServerBoolean("use_debug");
         items.clear();
         meso = 0;
+        debitedMeso = 0;
 
         for (Item item : exchangeItems) {
             KarmaManipulator.toggleKarmaFlagToUntradeable(item);
@@ -172,8 +175,8 @@ public class Trade {
                     InventoryManipulator.addFromDrop(chr.getClient(), item, show);
                 }
             }
-            if (meso > 0) {
-                chr.gainMeso(meso, show, true, show);
+            if (debitedMeso > 0) {
+                chr.gainMeso(debitedMeso, show, true, show);
             }
         } else {
             Trade p = partner;
@@ -185,6 +188,7 @@ public class Trade {
                 p != null ? p.meso : 0);
         }
         meso = 0;
+        debitedMeso = 0;
         if (items != null) {
             items.clear();
         }
@@ -215,6 +219,7 @@ public class Trade {
         if (chr.getMeso() >= meso) {
             chr.gainMeso(-meso, false, true, false);
             this.meso += meso;
+            debitedMeso += meso;
             chr.sendPacket(PacketCreator.getTradeMesoSet((byte) 0, this.meso));
             if (partner != null) {
                 partner.getChr().sendPacket(PacketCreator.getTradeMesoSet((byte) 1, this.meso));
@@ -359,6 +364,11 @@ public class Trade {
 
     //完成交易处理
     public static void completeTrade(Character chr) {
+        tryCompleteTrade(chr);
+    }
+
+    /** Returns true only for the confirmation that finished settlement for both participants. */
+    public static boolean tryCompleteTrade(Character chr) {
         Trade local = chr.getTrade();
         Trade partner = local.getPartner();
         if (local.checkCompleteHandshake()) {
@@ -369,12 +379,12 @@ public class Trade {
                 unlockAndCancel(local.getChr(), TradeResult.UNSUCCESSFUL);
                 chr.message(I18nUtil.getMessage("Trade.message.Mesos.Player"));
                 partner.getChr().message(I18nUtil.getMessage("Trade.message.Mesos.Partner"));
-                return;
+                return false;
             } else if (!partner.fitsMeso()) {
                 unlockAndCancel(partner.getChr(), TradeResult.UNSUCCESSFUL);
                 chr.message(I18nUtil.getMessage("Trade.message.Mesos.Player"));
                 partner.getChr().message(I18nUtil.getMessage("Trade.message.Mesos.Partner"));
-                return;
+                return false;
             }
 
             if (!local.fitsInInventory()) {//判断背包空间是否足够
@@ -388,7 +398,7 @@ public class Trade {
                     unlockAndCancel(local.getChr(), TradeResult.UNSUCCESSFUL_UNIQUE_ITEM_LIMIT);
                     partner.getChr().message(I18nUtil.getMessage("Trade.message.fitsUniquesInInventory"));
                 }
-                return;
+                return false;
             } else if (!partner.fitsInInventory()) {//判断背包空间是否足够
                 if (partner.fitsUniquesInInventory()) { //判断交易角色交易物品是否为唯一物品
                     //非唯一物品
@@ -400,7 +410,7 @@ public class Trade {
                     unlockAndCancel(partner.getChr(), TradeResult.UNSUCCESSFUL_UNIQUE_ITEM_LIMIT);
                     chr.message(I18nUtil.getMessage("Trade.message.fitsUniquesInInventory"));
                 }
-                return;
+                return false;
             }
             //默认限制15级以内的角色每天不可以交易超过100万金币
             int level = GameConfig.getServerInt("trade_limit_meso_under_level") ;
@@ -412,7 +422,7 @@ public class Trade {
                     unlockAndCancel(local.getChr(), TradeResult.NO_RESPONSE);
                     local.getChr().sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("Trade.message.Mesos.PerDayMax",level,mesomax)));
                     partner.getChr().sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("Trade.message.Mesos.PerDayMax1",level,mesomax)));
-                    return;
+                    return false;
                 } else {
                     local.getChr().addMesosTraded(local.exchangeMeso);
                 }
@@ -421,7 +431,7 @@ public class Trade {
                     unlockAndCancel(partner.getChr(), TradeResult.NO_RESPONSE);
                     partner.getChr().sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("Trade.message.Mesos.PerDayMax",level,mesomax)));
                     local.getChr().sendPacket(PacketCreator.serverNotice(1, I18nUtil.getMessage("Trade.message.Mesos.PerDayMax1",level,mesomax)));
-                    return;
+                    return false;
                 } else {
                     partner.getChr().addMesosTraded(partner.exchangeMeso);
                 }
@@ -433,7 +443,9 @@ public class Trade {
 
             partner.getChr().setTrade(null);
             chr.setTrade(null);
+            return true;
         }
+        return false;
     }
 
     private static void cancelTradeInternal(Character chr, byte selfResult, byte partnerResult) {

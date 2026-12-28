@@ -24,6 +24,8 @@ package org.gms.net.server.channel.handlers;
 import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.client.autoban.AutobanFactory;
+import org.gms.extension.event.CharacterFameEvent;
+import org.gms.extension.runtime.HostHooks;
 import org.gms.net.AbstractPacketHandler;
 import org.gms.net.packet.InPacket;
 import org.gms.util.PacketCreator;
@@ -61,6 +63,7 @@ public final class GiveFameHandler extends AbstractPacketHandler {
                 if (!player.isGM()) {
                     player.hasGivenFame(target);
                 }
+                HostHooks.publish(new CharacterFameEvent(player, target, famechange));
             } else {
                 player.message(I18nUtil.getMessage("GiveFameHandler.handlePacket.message1"));
             }
