@@ -25,6 +25,7 @@ import org.gms.client.BotClient;
 import org.gms.client.BuffStat;
 import org.gms.client.Character;
 import org.gms.client.Client;
+import org.gms.client.Client.FieldRecipient;
 import org.gms.client.autoban.AutobanFactory;
 import org.gms.client.inventory.Equip;
 import org.gms.client.inventory.InventoryType;
@@ -130,7 +131,7 @@ public class MapleMap {
     private final AtomicInteger droppedItemCount = new AtomicInteger(0);
     private final Collection<Character> characters = new LinkedHashSet<>();
     // 同一把角色锁维护。无连接的 BotClient 需要留在地图里，但不是广播接收者。
-    private final Set<Character> networkPlayers = new LinkedHashSet<>();
+    private final Map<Character, FieldRecipient> networkPlayers = new LinkedHashMap<>();
     private final Set<Character> chrDisconnectedWhileBroadcasting = ConcurrentHashMap.newKeySet();
     private final Map<Integer, Set<Integer>> mapParty = new LinkedHashMap<>();
     private final Map<Integer, Portal> portals = new HashMap<>();
@@ -271,7 +272,7 @@ public class MapleMap {
     private void broadcastPacket(Packet packet, Predicate<Character> chrFilter) {
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (chrFilter.test(chr)) {
                     chr.sendPacket(packet);
                 }
@@ -448,7 +449,7 @@ public class MapleMap {
     }
 
     private void spawnAndAddRangedMapObject(MapObject mapobject, DelayedPacketCreation packetbakery, SpawnCondition condition) {
-        List<Character> inRangeCharacters = new LinkedList<>();
+        List<FieldRecipient> recipients = new ArrayList<>();
         int curOID = getUsableOID();
 
         chrRLock.lock();
@@ -456,14 +457,17 @@ public class MapleMap {
         try {
             mapobject.setObjectId(curOID);
             this.mapobjects.put(curOID, mapobject);
-            for (Character chr : networkPlayers) {
-                if (condition == null || condition.canSpawn(chr)) {
-                    if (chr.getPosition().distanceSq(mapobject.getPosition()) <= getRangedDistance()) {
-                        if (!HostHooks.isArtificial(chr)) {
-                            inRangeCharacters.add(chr);
-                            chr.addVisibleMapObject(mapobject);
-                        }
-                    }
+            if (networkPlayers.isEmpty()) {
+                return;
+            }
+            double rangeSq = getRangedDistance();
+            Point position = mapobject.getPosition();
+            for (FieldRecipient recipient : networkPlayers.values()) {
+                Character chr = recipient.getPlayer();
+                if ((condition == null || condition.canSpawn(chr))
+                        && chr.getPosition().distanceSq(position) <= rangeSq && !HostHooks.isArtificial(chr)) {
+                    recipients.add(recipient);
+                    chr.addVisibleMapObject(mapobject);
                 }
             }
         } finally {
@@ -471,32 +475,8 @@ public class MapleMap {
             chrRLock.unlock();
         }
 
-        for (Character chr : inRangeCharacters) {
-            packetbakery.sendPackets(chr.getClient());
-        }
-    }
-
-    private void spawnRangedMapObject(MapObject mapobject, DelayedPacketCreation packetbakery, SpawnCondition condition) {
-        List<Character> inRangeCharacters = new LinkedList<>();
-
-        chrRLock.lock();
-        try {
-            int curOID = getUsableOID();
-            mapobject.setObjectId(curOID);
-            for (Character chr : characters) {
-                if (condition == null || condition.canSpawn(chr)) {
-                    if (chr.getPosition().distanceSq(mapobject.getPosition()) <= getRangedDistance()) {
-                        inRangeCharacters.add(chr);
-                        chr.addVisibleMapObject(mapobject);
-                    }
-                }
-            }
-        } finally {
-            chrRLock.unlock();
-        }
-
-        for (Character chr : inRangeCharacters) {
-            packetbakery.sendPackets(chr.getClient());
+        for (FieldRecipient recipient : recipients) {
+            packetbakery.sendPackets(recipient);
         }
     }
 
@@ -1439,7 +1419,7 @@ public class MapleMap {
     public boolean hasRealPlayers() {
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (chr.getClient() != null && !HostHooks.isArtificial(chr)) {
                     return true;
                 }
@@ -1458,7 +1438,7 @@ public class MapleMap {
                 return List.of();
             }
             List<Character> players = new ArrayList<>(networkPlayers.size());
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (chr.getClient() != null && !HostHooks.isArtificial(chr)) {
                     players.add(chr);
                 }
@@ -2337,13 +2317,8 @@ public class MapleMap {
     }
 
     public void spawnDoor(final DoorObject door) {
-        spawnAndAddRangedMapObject(door, c -> {
-            Character chr = c.getPlayer();
-            if (chr != null) {
-                door.sendSpawnData(c, false);
-                chr.addVisibleMapObject(door);
-            }
-        }, chr -> chr.getMapId() == door.getFrom().getId());
+        spawnAndAddRangedMapObject(door, c -> door.sendSpawnData(c, false),
+                chr -> chr.getMap() == door.getFrom());
     }
 
     public Portal getDoorPortal(int doorid) {
@@ -2772,7 +2747,7 @@ public class MapleMap {
         try {
             boolean added = characters.add(chr);
             if (!headless) {
-                networkPlayers.add(chr);
+                networkPlayers.put(chr, new FieldRecipient(chr, this));
             } else if (!added) {
                 networkPlayers.remove(chr);
             }
@@ -3122,15 +3097,31 @@ public class MapleMap {
         }
     }
 
-    public void removePlayer(Character chr) {
-        // 优先重分配该玩家控制的怪物 controller，防止后续步骤抛异常导致 leaveMap()->releaseControlledMonsters() 没执行，
-        // 怪物 controller 卡在已离线玩家身上（幽灵致怪物不动的根因之一）。
+    FieldRecipient getFieldRecipient(Client client) {
+        chrRLock.lock();
         try {
-            chr.releaseControlledMonsters();
-        } catch (Throwable t) {
-            log.warn(I18nUtil.getLogMessage("MapleMap.removePlayer.warn1"), chr.getName(), t);
+            return networkPlayers.get(client.getPlayer());
+        } finally {
+            chrRLock.unlock();
         }
+    }
 
+    // 候选人来自快照。登记与离图互斥，保证离图时能释放所有已分配的怪物。
+    public boolean registerMonsterController(Character chr, Monster monster) {
+        chrRLock.lock();
+        try {
+            FieldRecipient recipient = networkPlayers.get(chr);
+            if (recipient == null || !recipient.isCurrent()) {
+                return false;
+            }
+            chr.controlMonster(monster);
+            return true;
+        } finally {
+            chrRLock.unlock();
+        }
+    }
+
+    public void removePlayer(Character chr) {
         Channel cserv = chr.getClient() != null ? chr.getClient().getChannelServer() : null;
         chr.unregisterChairBuff();
 
@@ -3144,6 +3135,13 @@ public class MapleMap {
             removeCharacterLocked(chr);
         } finally {
             chrWLock.unlock();
+        }
+
+        // 先移出旧图的候选名单，避免把怪物控制权重新分配给正在离图的玩家。
+        try {
+            chr.releaseControlledMonsters();
+        } catch (Throwable t) {
+            log.warn(I18nUtil.getLogMessage("MapleMap.removePlayer.warn1"), chr.getName(), t);
         }
 
         if (cserv != null && MiniDungeonInfo.isDungeonMap(mapid)) {
@@ -3196,7 +3194,7 @@ public class MapleMap {
                 return;
             }
             ghosts = new ArrayList<>();
-            for (Character c : networkPlayers) {
+            for (Character c : networkPlayers.keySet()) {
                 if (c.isAwayFromWorld() && !HostHooks.isArtificial(c)) {
                     ghosts.add(c);
                 }
@@ -3306,7 +3304,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (broadcastClient(chr) != null && chr != source && !HostHooks.isArtificial(chr)
                         && (rangeSq == Double.POSITIVE_INFINITY || rangedFrom.distanceSq(chr.getPosition()) <= rangeSq)) {
                     sendBroadcastPacket(chr, packet);
@@ -3318,7 +3316,7 @@ public class MapleMap {
     }
 
     /** 某个连接拒绝入队时，仍需通知其他访客和地图上的玩家。 */
-    static void sendBroadcastPacket(Character recipient, Packet packet) {
+    public static void sendBroadcastPacket(Character recipient, Packet packet) {
         try {
             recipient.sendPacket(packet);
         } catch (RejectedExecutionException e) {
@@ -3383,7 +3381,7 @@ public class MapleMap {
     private void broadcastBossHpMessage(Monster mm, int bossHash, Character source, Packet packet, double rangeSq, Point rangedFrom) {
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 Client client = broadcastClient(chr);
                 if (client != null && chr != source && !HostHooks.isArtificial(chr)
                         && (rangeSq == Double.POSITIVE_INFINITY || rangedFrom.distanceSq(chr.getPosition()) <= rangeSq)) {
@@ -3407,7 +3405,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (broadcastClient(chr) != null
                         && (rangeSq == Double.POSITIVE_INFINITY || rangedFrom.distanceSq(chr.getPosition()) <= rangeSq)) {
                     chr.sendPacket(PacketCreator.dropItemFromMapObject(chr, mdrop, dropperPos, dropPos, mod));
@@ -3430,7 +3428,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 Client client = broadcastClient(chr);
                 if (client != null && chr != source && (!gmBroadcast || chr.isGM())) {
                     client.sendPacket(PacketCreator.spawnPlayerMapObject(client, player, enteringField));
@@ -3445,7 +3443,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 Client client = broadcastClient(chr);
                 if (client != null && chr != source) {
                     client.sendPacket(PacketCreator.updateCharLook(client, player));
@@ -3779,8 +3777,14 @@ public class MapleMap {
 
     public void moveMonster(Monster monster, Point reportedPos) {
         monster.setPosition(reportedPos);
-        for (Character chr : getAllPlayers()) {
-            updateMapObjectVisibility(chr, monster);
+        // 与普通广播保持同一离图边界，避免用旧名单向已切图的玩家补发怪物。
+        chrRLock.lock();
+        try {
+            for (Character chr : characters) {
+                updateMapObjectVisibility(chr, monster);
+            }
+        } finally {
+            chrRLock.unlock();
         }
     }
 
@@ -3970,7 +3974,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (broadcastClient(chr) != null) {
                     sendNightEffect(chr);
                 }
@@ -4342,8 +4346,7 @@ public class MapleMap {
     }
 
     private interface DelayedPacketCreation {
-
-        void sendPackets(Client c);
+        void sendPackets(FieldRecipient recipient);
     }
 
     private interface SpawnCondition {
@@ -4407,7 +4410,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (broadcastClient(chr) != null && chr != source && chr.isGM()
                         && (rangeSq == Double.POSITIVE_INFINITY || rangedFrom.distanceSq(chr.getPosition()) <= rangeSq)) {
                     chr.sendPacket(packet);
@@ -4422,7 +4425,7 @@ public class MapleMap {
         removeDisconnectedCharacters();
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers) {
+            for (Character chr : networkPlayers.keySet()) {
                 if (broadcastClient(chr) != null && chr != source && !chr.isGM()) {
                     chr.sendPacket(packet);
                 }

@@ -513,9 +513,9 @@ class InventoryOperationBatchTest {
         var players = MapleMap.class.getDeclaredField("networkPlayers");
         players.setAccessible(true);
         @SuppressWarnings("unchecked")
-        var recipients = (java.util.Set<Character>) players.get(map);
-        recipients.add(first);
-        recipients.add(second);
+        var recipients = (java.util.Map<Character, Client.FieldRecipient>) players.get(map);
+        recipients.put(first, new Client.FieldRecipient(first, map));
+        recipients.put(second, new Client.FieldRecipient(second, map));
         clearInvocations(second.getClient());
         doThrow(new RejectedExecutionException()).when(client).sendPacket(any(Packet.class));
         shop.closeShop();

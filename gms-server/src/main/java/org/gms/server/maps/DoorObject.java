@@ -110,36 +110,41 @@ public class DoorObject extends AbstractMapObject {
     }
 
     public void sendSpawnData(Client client, boolean launched) {
-        Character chr = client.getPlayer();
-        if (this.getFrom().getId() == chr.getMapId()) {
-            if (chr.getParty() != null && (this.getOwnerId() == chr.getId() || chr.getParty().getMemberById(this.getOwnerId()) != null)) {
-                chr.sendPacket(PacketCreator.partyPortal(this.getFrom().getId(), this.getTo().getId(), this.toPosition()));
-            }
+        sendSpawnData(from.getFieldRecipient(client), launched);
+    }
 
-            chr.sendPacket(PacketCreator.spawnPortal(this.getFrom().getId(), this.getTo().getId(), this.toPosition()));
-            if (!this.inTown()) {
-                chr.sendPacket(PacketCreator.spawnDoor(this.getOwnerId(), this.getPosition(), launched));
-            }
+    void sendSpawnData(Client.FieldRecipient recipient, boolean launched) {
+        if (recipient == null || !recipient.isCurrent()) {
+            return;
+        }
+        if (isPartyDoor(recipient.getPlayer())) {
+            recipient.sendPacket(PacketCreator.partyPortal(from.getId(), to.getId(), toPosition()));
+        }
+        recipient.sendPacket(PacketCreator.spawnPortal(from.getId(), to.getId(), toPosition()));
+        if (!inTown()) {
+            recipient.sendPacket(PacketCreator.spawnDoor(ownerId, getPosition(), launched));
         }
     }
 
     @Override
     public void sendDestroyData(Client client) {
-        Character chr = client.getPlayer();
-        if (from.getId() == chr.getMapId()) {
-            Party party = chr.getParty();
-            if (party != null && (ownerId == chr.getId() || party.getMemberById(ownerId) != null)) {
-                client.sendPacket(PacketCreator.partyPortal(MapId.NONE, MapId.NONE, new Point(-1, -1)));
-            }
-            client.sendPacket(PacketCreator.removeDoor(ownerId, inTown()));
-        }
+        sendDestroyData(client, false);
     }
 
     public void sendDestroyData(Client client, boolean partyUpdate) {
-        if (client != null && from.getId() == client.getPlayer().getMapId()) {
-            client.sendPacket(PacketCreator.partyPortal(MapId.NONE, MapId.NONE, new Point(-1, -1)));
-            client.sendPacket(PacketCreator.removeDoor(ownerId, inTown()));
+        Client.FieldRecipient recipient = client == null ? null : from.getFieldRecipient(client);
+        if (recipient == null || !recipient.isCurrent()) {
+            return;
         }
+        if (partyUpdate || isPartyDoor(recipient.getPlayer())) {
+            recipient.sendPacket(PacketCreator.partyPortal(MapId.NONE, MapId.NONE, new Point(-1, -1)));
+        }
+        recipient.sendPacket(PacketCreator.removeDoor(ownerId, inTown()));
+    }
+
+    private boolean isPartyDoor(Character chr) {
+        Party party = chr.getParty();
+        return party != null && (ownerId == chr.getId() || party.getMemberById(ownerId) != null);
     }
 
     public int getOwnerId() {

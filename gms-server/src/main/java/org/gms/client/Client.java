@@ -141,7 +141,7 @@ public class Client extends ChannelInboundHandlerAdapter {
     private io.netty.channel.Channel ioChannel;
     private Character player;
     private final Object fieldMovementLock = new Object();
-    private int fieldMovementGeneration = INITIAL_FIELD_KEY;
+    private volatile int fieldMovementGeneration = INITIAL_FIELD_KEY;
     private boolean fieldMovementReady = true;
     private int channel = 1;
     private int accId = -4;
@@ -1908,18 +1908,51 @@ public class Client extends ChannelInboundHandlerAdapter {
         }
     }
 
+    // 每次进图绑定一次。锁外组包和 EventLoop 写包都沿用原序号，不能在发包时重新取号。
+    public static final class FieldRecipient {
+        private final Client client;
+        @Getter
+        private final Character player;
+        private final MapleMap map;
+        private final int generation;
+
+        public FieldRecipient(Character player, MapleMap map) {
+            this.player = player;
+            this.client = player.getClient();
+            this.map = map;
+            this.generation = client.fieldMovementGeneration;
+        }
+
+        public boolean isCurrent() {
+            return generation == client.fieldMovementGeneration && player.getClient() == client
+                    && client.player == player && player.getMap() == map;
+        }
+
+        public void sendPacket(Packet packet) {
+            if (isCurrent()) {
+                client.sendPacket(packet, this);
+            }
+        }
+    }
+
     public void sendPacket(Packet packet) {
+        sendPacket(packet, null);
+    }
+
+    private void sendPacket(Packet packet, FieldRecipient recipient) {
         Objects.requireNonNull(packet);
         var eventLoop = ioChannel.eventLoop();
         if (eventLoop.inEventLoop()) {
             // 先写已经入队的背包变更，仍在当前调用中直写。
             writeQueuedPackets();
-            ioChannel.writeAndFlush(packet);
+            if (recipient == null || recipient.isCurrent()) {
+                ioChannel.writeAndFlush(packet);
+            }
             return;
         }
 
         // 发包可能发生在角色 monitor 内，生产线程和 EventLoop 均不能等待发包锁。
-        var queued = new QueuedPacket(packet);
+        var queued = new QueuedPacket(packet, recipient);
         queuedPackets.add(queued);
         PacketDrain drain = pendingPacketDrain.get();
         if (drain == null) {
@@ -1947,13 +1980,13 @@ public class Client extends ChannelInboundHandlerAdapter {
             return;
         }
         // 划定本批；写包回调重入时可能先取走外层批次的结束标记。
-        var end = new QueuedPacket(null);
+        var end = new QueuedPacket(null, null);
         queuedPackets.add(end);
         while (!end.drained) {
             QueuedPacket queued = queuedPackets.remove();
             if (queued.packet == null) {
                 queued.drained = true;
-            } else {
+            } else if (queued.recipient == null || queued.recipient.isCurrent()) {
                 ioChannel.writeAndFlush(queued.packet);
             }
         }
@@ -1972,10 +2005,12 @@ public class Client extends ChannelInboundHandlerAdapter {
 
     private static final class QueuedPacket {
         private final Packet packet;
+        private final FieldRecipient recipient;
         private boolean drained; // 结束标记由 EventLoop 标记。
 
-        private QueuedPacket(Packet packet) {
+        private QueuedPacket(Packet packet, FieldRecipient recipient) {
             this.packet = packet;
+            this.recipient = recipient;
         }
     }
 

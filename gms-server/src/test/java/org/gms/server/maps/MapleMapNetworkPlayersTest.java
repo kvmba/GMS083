@@ -1,5 +1,6 @@
 package org.gms.server.maps;
 
+import io.netty.channel.ChannelHandlerContext;
 import org.gms.client.BotClient;
 import org.gms.client.Character;
 import org.gms.client.Client;
@@ -8,8 +9,12 @@ import org.gms.config.GameConfig;
 import org.gms.constants.id.MapId;
 import org.gms.constants.id.MobId;
 import org.gms.manager.ServerManager;
+import org.gms.net.opcodes.SendOpcode;
 import org.gms.net.packet.Packet;
 import org.gms.net.server.Server;
+import org.gms.net.server.channel.handlers.PlayerMapTransitionHandler;
+import org.gms.net.server.services.task.channel.OverallService;
+import org.gms.net.server.services.type.ChannelServices;
 import org.gms.net.server.world.Party;
 import org.gms.net.server.world.PartyCharacter;
 import org.gms.net.server.world.World;
@@ -30,22 +35,30 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.MessageSource;
 
 import java.awt.Point;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.RETURNS_MOCKS;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -68,7 +81,255 @@ class MapleMapNetworkPlayersTest {
         ServiceProperty properties = mock(ServiceProperty.class);
         when(properties.getLanguage()).thenReturn("zh-CN");
         when(context.getBean(ServiceProperty.class)).thenReturn(properties);
+        MessageSource messages = mock(MessageSource.class);
+        when(messages.getMessage(anyString(), any(Object[].class), any(Locale.class))).thenAnswer(i -> i.getArgument(0));
+        when(context.getBean(anyString(), eq(MessageSource.class))).thenReturn(messages);
         new ServerManager().setApplicationContext(context);
+    }
+
+    private static Client connectedClient(Server server, ChannelHandlerContext context, List<Packet> written) {
+        when(server.isOnline()).thenReturn(true);
+        when(context.channel().remoteAddress()).thenReturn(new InetSocketAddress(0));
+        when(context.channel().writeAndFlush(any(Packet.class))).thenAnswer(i -> {
+            written.add(i.getArgument(0));
+            return null;
+        });
+        Client client = Client.createChannelClient(1, "127.0.0.1", null, 0, 1);
+        client.channelActive(context);
+        return client;
+    }
+
+    @Test
+    void fieldPacketsFollowTheVisitAcrossQueuedAndInlineWrites() {
+        Server server = mock(Server.class);
+        ChannelHandlerContext context = mock(ChannelHandlerContext.class, RETURNS_DEEP_STUBS);
+        var written = new ArrayList<Packet>();
+        try (var servers = mockStatic(Server.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            Client client = connectedClient(server, context, written);
+            Character player = character(1, client);
+            client.setPlayer(player);
+            MapleMap map = new MapleMap(105100300, 0, 1, 105100100, 1);
+            MapleMap otherInstance = new MapleMap(105100300, 0, 1, 105100100, 1);
+            when(player.getMap()).thenReturn(map);
+            var first = new Client.FieldRecipient(player, map);
+            Packet stale = mock(Packet.class);
+            Packet inventory = mock(Packet.class);
+            Packet spawn = mock(Packet.class);
+            Packet control = mock(Packet.class);
+            first.sendPacket(stale);
+            client.sendPacket(inventory);
+
+            // The protocol byte repeats after 256 warps. Keep the full visit number server-side.
+            for (int i = 0; i < 255; i++) {
+                client.finishFieldMovementTransition(client.beginFieldMovementTransition());
+            }
+            int next = client.beginFieldMovementTransition();
+            assertEquals(Client.INITIAL_FIELD_KEY, next & 0xff);
+            var current = new Client.FieldRecipient(player, map);
+            current.sendPacket(spawn);
+            when(context.channel().eventLoop().inEventLoop()).thenReturn(true);
+            first.sendPacket(stale);
+            new Client.FieldRecipient(player, otherInstance).sendPacket(stale);
+            current.sendPacket(control);
+            client.finishFieldMovementTransition(next);
+            assertEquals(List.of(inventory, spawn, control), written);
+
+            // An inline write drains earlier packets first. Their callbacks can start a warp.
+            when(context.channel().eventLoop().inEventLoop()).thenReturn(false);
+            client.sendPacket(inventory);
+            var channel = context.channel();
+            doAnswer(i -> {
+                written.add(inventory);
+                client.beginFieldMovementTransition();
+                return null;
+            }).when(channel).writeAndFlush(inventory);
+            when(context.channel().eventLoop().inEventLoop()).thenReturn(true);
+            current.sendPacket(stale);
+            assertEquals(List.of(inventory, spawn, control, inventory), written);
+        }
+    }
+
+    private static Character enterPlayer(Client client, MapleMap map, int id) {
+        Character player = Character.getDefault(client);
+        player.setId(id);
+        player.setName("Player" + id);
+        player.setLoggedIn(true);
+        player.markPresentInWorld();
+        player.setMap(map);
+        client.setPlayer(player);
+        when(client.getChannelServer().getPlayerStorage().getCharacterById(id)).thenReturn(player);
+        map.addPlayer(player);
+        return player;
+    }
+
+    @Test
+    void rangedSpawnsAndDoorUpdatesUseTheVisitCapturedOnEntry() {
+        MapleMap map = new MapleMap(105100300, 0, 1, 105100100, 1);
+        map.setOnFirstUserEnter("");
+        map.setOnUserEnter("");
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
+        var context = mock(ChannelHandlerContext.class, RETURNS_DEEP_STUBS);
+        when(context.channel().eventLoop().inEventLoop()).thenReturn(true);
+        var written = new ArrayList<Packet>();
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(mock(TimerManager.class));
+            Client client = connectedClient(server, context, written);
+            Character player = enterPlayer(client, map, 42);
+            DoorObject door = new DoorObject(player.getId(), new MapleMap(105100100, 0, 1, 105100100, 1),
+                    map, -1, new Point(), new Point());
+            written.clear();
+            door.sendSpawnData(client);
+            assertEquals(1, written.size());
+            door.sendDestroyData(client, true);
+            assertEquals(3, written.size());
+            written.clear();
+
+            // Warp starts after recipient selection, before the spawn packet is ready.
+            Reactor reactor = mock(Reactor.class);
+            when(reactor.getPosition()).thenReturn(new Point());
+            when(reactor.makeSpawnData()).thenAnswer(i -> {
+                client.beginFieldMovementTransition();
+                return mock(Packet.class);
+            });
+            map.spawnReactor(reactor);
+            verify(reactor).makeSpawnData();
+            assertTrue(written.isEmpty());
+            // The old map is still attached. A party update must not borrow the new generation.
+            door.sendSpawnData(client);
+            door.sendDestroyData(client, true);
+            assertTrue(written.isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"105100300, 8830000, false", "105100400, 8830007, false", "105100300, 8830000, true"})
+    void respawnLeavesBalrogAndItsControllersInTheTomb(int field, int body, boolean withTeammate) {
+        MapleMap tomb = new MapleMap(field, 0, 1, 105100100, 1);
+        MapleMap town = new MapleMap(105100100, 0, 1, 105040300, 1);
+        for (MapleMap m : List.of(tomb, town)) {
+            m.setOnFirstUserEnter("");
+            m.setOnUserEnter("");
+        }
+        Portal portal = mock(Portal.class);
+        when(portal.getTargetMapId()).thenReturn(MapId.NONE);
+        when(portal.getPosition()).thenReturn(new Point(0, 0));
+        town.addPortal(portal);
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
+        when(server.getWorld(0).getChannel(1).getServiceAccess(ChannelServices.OVERALL))
+                .thenReturn(mock(OverallService.class));
+        TimerManager timer = mock(TimerManager.class);
+        ThreadManager threadManager = mock(ThreadManager.class);
+        ArrayDeque<Runnable> updates = new ArrayDeque<>();
+        doAnswer(i -> {
+            i.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(threadManager).newTask(any(Runnable.class));
+        when(timer.schedule(any(Runnable.class), eq(200L))).thenAnswer(i -> {
+            updates.add(i.getArgument(0));
+            return mock(ScheduledFuture.class);
+        });
+        try (var servers = mockStatic(Server.class);
+             var threads = mockStatic(ThreadManager.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            threads.when(ThreadManager::getInstance).thenReturn(threadManager);
+            timers.when(TimerManager::getInstance).thenReturn(timer);
+            configs.when(() -> GameConfig.getServerInt("map_visited_size")).thenReturn(10);
+            ChannelHandlerContext context = mock(ChannelHandlerContext.class, RETURNS_DEEP_STUBS);
+            var written = new ArrayList<Packet>();
+            Client client = connectedClient(server, context, written);
+            when(context.channel().eventLoop().inEventLoop()).thenReturn(true);
+            when(client.getChannelServer().getMapFactory().getMap(town.getId())).thenReturn(town);
+            Character player = enterPlayer(client, tomb, 42);
+            Character teammate;
+            ChannelHandlerContext other = mock(ChannelHandlerContext.class, RETURNS_DEEP_STUBS);
+            if (withTeammate) {
+                when(other.channel().eventLoop().inEventLoop()).thenReturn(true);
+                // Player appearance loads equipment data from the database. Only stub the join.
+                try (var appearance = mockStatic(PacketCreator.class, RETURNS_MOCKS)) {
+                    teammate = enterPlayer(connectedClient(server, other, new ArrayList<>()), tomb, 43);
+                }
+            } else {
+                teammate = null;
+            }
+
+            // BalrogBattle starts with a fake body and two active parts.
+            MonsterStats stats = new MonsterStats();
+            stats.setHp(10000);
+            stats.setBoss(true);
+            for (int id : new int[]{body, body + 2, body + 6}) {
+                Monster part = new Monster(id, stats);
+                part.setPosition(new Point(412, 258));
+                if (id == body) {
+                    tomb.spawnFakeMonster(part);
+                } else {
+                    tomb.spawnMonster(part);
+                }
+            }
+            new PlayerMapTransitionHandler().handlePacket(null, client);
+            player.updateHp(0);
+            updates.remove().run();
+            assertFalse(player.isAlive());
+            assertEquals(3, player.getNumControlledMonsters());
+            written.clear();
+            Monster last = new ArrayList<>(player.getControlledMonsters()).getLast();
+            if (withTeammate) {
+                // While the first part is being handed over, another hit already took the last one.
+                var channel = other.channel();
+                doAnswer(i -> {
+                    if (last.getController() == player) {
+                        last.aggroSwitchController(teammate, true);
+                    }
+                    return null;
+                }).when(channel).writeAndFlush(any(Packet.class));
+            }
+
+            player.respawn(tomb.getReturnMapId());
+
+            assertEquals(town, player.getMap());
+            assertTrue(town.getAllMonsters().isEmpty());
+            assertEquals(3, tomb.getAllMonsters().size());
+            assertEquals(0, player.getNumControlledMonsters());
+            for (Monster monster : tomb.getAllMonsters()) {
+                assertSame(teammate, monster.getController());
+                monster.aggroSwitchController(player, true); // A late attempt from a pre-warp candidate list.
+                assertSame(teammate, monster.getController());
+            }
+            if (withTeammate) {
+                assertEquals(3, teammate.getNumControlledMonsters());
+                assertTrue(last.isControllerHasAggro(), "The old controller's snapshot must not reset fresh aggro");
+                // A stop notification can re-enter control assignment before removal finishes.
+                var channel = other.channel();
+                doAnswer(i -> {
+                    if (last.getController() == null) {
+                        last.aggroSwitchController(teammate, true);
+                    }
+                    return null;
+                }).when(channel).writeAndFlush(any(Packet.class));
+                last.aggroRemoveController();
+                assertSame(teammate, last.getController());
+                assertEquals(3, teammate.getNumControlledMonsters());
+            }
+            boolean warped = false;
+            for (Packet packet : written) {
+                ByteBuffer p = ByteBuffer.wrap(packet.getBytes()).order(ByteOrder.LITTLE_ENDIAN);
+                int opcode = p.getShort() & 0xffff;
+                if (opcode == SendOpcode.SET_FIELD.getValue()) {
+                    warped = true;
+                } else if (opcode == SendOpcode.SPAWN_MONSTER_CONTROL.getValue()) {
+                    assertFalse(warped, "Old controller packets must precede SET_FIELD");
+                    assertEquals(0, p.get(), "A departing player must not regain control");
+                } else if (warped) {
+                    assertFalse(opcode == SendOpcode.SPAWN_MONSTER.getValue());
+                }
+            }
+            assertTrue(warped);
+        }
     }
 
     @Test

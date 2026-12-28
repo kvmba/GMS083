@@ -1843,11 +1843,12 @@ public class Character extends AbstractCharacterObject {
         Packet warpPacket = explicitPosition
                 ? PacketCreator.getWarpToMap(to, spawnPortal, pos, this, fieldKey)
                 : PacketCreator.getWarpToMap(to, spawnPortal, this, fieldKey);
+        // 先退出旧图的广播名单，让持有地图读锁的广播和停止控制包都排在 SET_FIELD 前。
+        map.removePlayer(this);
         warpClient.sendPacket(warpPacket);
         if (partyQuest instanceof Pyramid pyramid) {
             pyramid.sendEntryClock(warpClient, to.getId());
         }
-        map.removePlayer(this);
         if (client.getChannelServer().getPlayerStorage().getCharacterById(getId()) != null) {
             // 返程资格只属于本次上海行程，乘机、导游或缩地石离境均失效。
             if (MapId.isShanghai(map.getId()) && !MapId.isShanghai(to.getId())) {
@@ -2031,22 +2032,20 @@ public class Character extends AbstractCharacterObject {
     }
 
     public void controlMonster(Monster monster) {
-        if (cpnLock.tryLock()) {
-            try {
-                controlled.add(monster);
-            } finally {
-                cpnLock.unlock();
-            }
+        cpnLock.lock();
+        try {
+            controlled.add(monster);
+        } finally {
+            cpnLock.unlock();
         }
     }
 
     public void stopControllingMonster(Monster monster) {
-        if (cpnLock.tryLock()) {
-            try {
-                controlled.remove(monster);
-            } finally {
-                cpnLock.unlock();
-            }
+        cpnLock.lock();
+        try {
+            controlled.remove(monster);
+        } finally {
+            cpnLock.unlock();
         }
     }
 
@@ -2080,7 +2079,7 @@ public class Character extends AbstractCharacterObject {
         }
 
         for (Monster monster : controlledMonsters) {
-            monster.aggroRedirectController();
+            monster.aggroRedirectController(this);
         }
     }
 
@@ -6071,7 +6070,6 @@ public class Character extends AbstractCharacterObject {
     }
 
     public void leaveMap() {
-        releaseControlledMonsters();
         visibleMapObjects.clear();
         setChair(-1);
         if (hpDecreaseTask != null) {

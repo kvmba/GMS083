@@ -2110,29 +2110,32 @@ public class Monster extends AbstractLoadedLife {
      * @return 旧控制器及其仇恨状态
      */
     public Pair<Character, Boolean> aggroRemoveController(boolean announceToController) {
-        Character chrController;
-        boolean hadAggro;
-
         aggroUpdateLock.lock();
         try {
-            chrController = getActiveController();
-            hadAggro = isControllerHasAggro();
-
-            this.setController(null);
-            this.setControllerHasAggro(false);
-            this.setControllerKnowsAboutAggro(false);
+            boolean hadAggro = isControllerHasAggro();
+            Character previous = replaceControllerLocked(null, false, announceToController);
+            return new Pair<>(previous, hadAggro);
         } finally {
             aggroUpdateLock.unlock();
         }
+    }
 
-        if (chrController != null) { // this can/should only happen when a hidden gm attacks the monster
-            if (announceToController && !this.isFake()) {
-                chrController.sendPacket(PacketCreator.stopControllingMonster(this.getObjectId()));
+    // 先完成交接，再通知旧控制者。写包回调可能重入，不能覆盖回调中新取得的控制权。
+    private Character replaceControllerLocked(Character next, boolean immediateAggro, boolean announceToPrevious) {
+        Character previous = getActiveController();
+        setController(next);
+        setControllerHasAggro(next != null && immediateAggro);
+        setControllerKnowsAboutAggro(false);
+        setControllerHasPuppet(false);
+        if (previous != null) {
+            if (announceToPrevious && !isFake()) {
+                MapleMap.sendBroadcastPacket(previous, PacketCreator.stopControllingMonster(getObjectId()));
             }
-            chrController.stopControllingMonster(this);
+            if (getController() != previous) {
+                previous.stopControllingMonster(this);
+            }
         }
-
-        return new Pair<>(chrController, hadAggro);
+        return previous;
     }
 
     /**
@@ -2150,22 +2153,20 @@ public class Monster extends AbstractLoadedLife {
                     return;
                 }
 
-                aggroRemoveController();
-                if (!(newController != null && newController.isLoggedInWorld() && newController.getMap() == this.getMap())) {
+                if (newController != null && (!newController.isLoggedInWorld()
+                        || !map.registerMonsterController(newController, this))) {
                     return;
                 }
-
-                this.setController(newController);
-                this.setControllerHasAggro(immediateAggro);
-                this.setControllerKnowsAboutAggro(false);
-                this.setControllerHasPuppet(false);
+                replaceControllerLocked(newController, immediateAggro, true);
+                if (newController == null) {
+                    return;
+                }
             } finally {
                 aggroUpdateLock.unlock();
             }
 
             this.aggroUpdatePuppetVisibility();
             aggroMonsterControl(newController.getClient(), this, immediateAggro);
-            newController.controlMonster(this);
         }
     }
 
@@ -2263,9 +2264,18 @@ public class Monster extends AbstractLoadedLife {
      * Ensures controllability removal of the current player controller, and
      * fetches for any player on the map to start controlling in place.
      */
-    public void aggroRedirectController() {
-        this.aggroRemoveController();   // don't care if new controller not found, at least remove current controller
-        this.aggroUpdateController();
+    public void aggroRedirectController(Character previousController) {
+        aggroUpdateLock.lock();
+        try {
+            // 释放名单是快照，不能撤销队友在此期间取得的控制权和仇恨。
+            if (getController() != previousController) {
+                return;
+            }
+            replaceControllerLocked(null, false, true);
+        } finally {
+            aggroUpdateLock.unlock();
+        }
+        aggroUpdateController();
     }
 
     /**
@@ -2338,7 +2348,9 @@ public class Monster extends AbstractLoadedLife {
     private static void aggroMonsterControl(Client c, Monster mob, boolean immediateAggro) {
         mob.aggroUpdateLock.lock();
         try {
-            if (!mob.isHitReactionActive()) {
+            // 选定控制者后可能已经发生离图或控制权移交。
+            Character controller = mob.getActiveController();
+            if (controller != null && controller.getClient() == c && !mob.isHitReactionActive()) {
                 c.sendPacket(PacketCreator.controlMonster(mob, false, immediateAggro));
             }
         } finally {
