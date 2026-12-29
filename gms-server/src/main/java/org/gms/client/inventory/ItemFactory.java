@@ -240,11 +240,11 @@ public enum ItemFactory {
     }
 
     public void saveItems(List<Pair<Item, InventoryType>> items, int id, Connection con) throws SQLException {
-        saveItems(items, id, con, null);
+        saveItems(items, id, con, null, Inventory.MAX_SLOTS);
     }
 
-    void saveItems(List<Pair<Item, InventoryType>> items, int id, Connection con,
-                   EnumSet<InventoryType> tabs) throws SQLException {
+    public void saveItems(List<Pair<Item, InventoryType>> items, int id, Connection con,
+                          EnumSet<InventoryType> tabs, int inventorySlotLimit) throws SQLException {
         Lock lock = locks[id % lockCount];
         lock.lock();
         try {
@@ -258,6 +258,8 @@ public enum ItemFactory {
                 StringBuilder query = new StringBuilder();
                 query.append("DELETE `inventoryitems`, `inventoryequipment` FROM `inventoryitems` LEFT JOIN `inventoryequipment` USING(`inventoryitemid`) WHERE `type` = ? AND `");
                 query.append(account ? "accountid" : "characterid").append("` = ?");
+                // 快照和雇佣商人只重写本次登录加载的格子，保留隐藏物品及其装备明细。
+                if (this == INVENTORY) query.append(" AND `inventoryitems`.`position` <= ?");
                 if (tabs != null) {
                     query.append(" AND inventorytype IN (");
                     for (InventoryType tab : tabs) query.append(tab.getType()).append(',');
@@ -267,6 +269,7 @@ public enum ItemFactory {
                 try (PreparedStatement ps = con.prepareStatement(query.toString())) {
                     ps.setInt(1, value);
                     ps.setInt(2, id);
+                    if (this == INVENTORY) ps.setInt(3, inventorySlotLimit);
                     ps.executeUpdate();
                 }
 

@@ -113,6 +113,7 @@ public class CharacterSnapshot {
     }
 
     // ---- 背包物品（inventoryitems + inventoryequipment）----
+    public byte inventorySlotLimit;
     public List<ItemInfo> inventory;
 
     // ---- 仓库物品（inventoryitems，type=STORAGE）----

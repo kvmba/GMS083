@@ -75,7 +75,7 @@ public final class MerchantStorage implements AutoCloseable {
                 tabs.add(InventoryType.EQUIPPED);
                 for (Item item : equipped.inventory.values()) items.add(new Pair<>(item, InventoryType.EQUIPPED));
             }
-            ItemFactory.INVENTORY.saveItems(items, chr.getId(), con, tabs);
+            ItemFactory.INVENTORY.saveItems(items, chr.getId(), con, tabs, chr.getInventorySlotLimit());
         } finally {
             if (equipped != null) equipped.unlockInventory();
         }

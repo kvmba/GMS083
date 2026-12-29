@@ -358,6 +358,7 @@ public enum SendOpcode implements Opcode {
 
     UPDATE_HPMPAALERT(0x1000), // 更新HP/MP/EXP警报
     UPDATE_STORAGE_SLOT_LIMIT(0x1001), // 仓库可购买扩容上限（1字节，最大124）
+    UPDATE_INVENTORY_SLOT_LIMIT(0x1002), // 本次登录的背包上限（96 或 120）
     ;
     private int code = -2;
 

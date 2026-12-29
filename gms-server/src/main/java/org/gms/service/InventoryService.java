@@ -79,20 +79,31 @@ public class InventoryService {
         );
     }
 
+    private static QueryWrapper inventoryQuery(int characterId) {
+        return QueryWrapper.create()
+                .select(INVENTORYITEMS_D_O.ALL_COLUMNS, INVENTORYEQUIPMENT_D_O.ALL_COLUMNS)
+                .from(INVENTORYITEMS_D_O.as("i"))
+                .leftJoin(INVENTORYEQUIPMENT_D_O.as("e")).on(INVENTORYITEMS_D_O.INVENTORYITEMID.eq(INVENTORYEQUIPMENT_D_O.INVENTORYITEMID))
+                .where(INVENTORYITEMS_D_O.TYPE.eq(ItemFactory.INVENTORY.getValue()))
+                .and(INVENTORYITEMS_D_O.CHARACTERID.eq(characterId));
+    }
+
+    /** 登录只读取当前上限内的物品，负数的穿戴位置始终保留。 */
+    public List<InventorySearchRtnDTO> loadCharacterInventory(int characterId, int slotLimit) {
+        List<Row> rows = inventoryitemsMapper.selectListByQueryAs(inventoryQuery(characterId)
+                .and(INVENTORYITEMS_D_O.POSITION.le(slotLimit)), Row.class);
+        List<InventorySearchRtnDTO> items = new ArrayList<>(rows.size());
+        for (Row row : rows) items.add(buildByDb(row));
+        return items;
+    }
+
     public List<InventorySearchRtnDTO> getInventoryList(InventorySearchReqDTO data) {
         RequireUtil.requireNotNull(data.getInventoryType(), I18nUtil.getExceptionMessage("PARAMETER_SHOULD_NOT_EMPTY", "inventoryType"));
         RequireUtil.requireNotNull(data.getCharacterId(), I18nUtil.getExceptionMessage("PARAMETER_SHOULD_NOT_EMPTY", "characterId"));
         InventoryType inventoryType = InventoryType.getByType(data.getInventoryType());
         RequireUtil.requireNotNull(inventoryType, I18nUtil.getExceptionMessage("UNKNOWN_PARAMETER_VALUE", "inventoryType", data.getInventoryType()));
-        List<Row> results = inventoryitemsMapper.selectListByQueryAs(QueryWrapper.create()
-                .select(INVENTORYITEMS_D_O.ALL_COLUMNS, INVENTORYEQUIPMENT_D_O.ALL_COLUMNS)
-                .from(INVENTORYITEMS_D_O.as("i"))
-                .leftJoin(INVENTORYEQUIPMENT_D_O.as("e")).on(INVENTORYITEMS_D_O.INVENTORYITEMID.eq(INVENTORYEQUIPMENT_D_O.INVENTORYITEMID))
-                // 只查询指定栏目
-                .where(INVENTORYITEMS_D_O.INVENTORYTYPE.eq(data.getInventoryType()))
-                // 只查询背包
-                .and(INVENTORYITEMS_D_O.TYPE.eq(ItemFactory.INVENTORY.getValue()))
-                .and(INVENTORYITEMS_D_O.CHARACTERID.eq(data.getCharacterId())), Row.class);
+        List<Row> results = inventoryitemsMapper.selectListByQueryAs(inventoryQuery(data.getCharacterId())
+                .and(INVENTORYITEMS_D_O.INVENTORYTYPE.eq(data.getInventoryType())), Row.class);
         List<InventorySearchRtnDTO> rtnDTOList = new ArrayList<>();
         Set<Character> characterSet = new HashSet<>();
         for (Row obj : results) {
@@ -100,7 +111,9 @@ public class InventoryService {
             Character character = getCharacterById(characterId);
             // 过滤在线玩家
             if (character == null) {
-                rtnDTOList.add(buildByDb(obj));
+                InventorySearchRtnDTO item = buildByDb(obj);
+                item.setItemName(ItemInformationProvider.getInstance().getName(item.getItemId()));
+                rtnDTOList.add(item);
             } else {
                 characterSet.add(character);
             }
@@ -158,7 +171,6 @@ public class InventoryService {
     }
 
     private InventorySearchRtnDTO buildByDb(Row obj) {
-        ItemInformationProvider ii = ItemInformationProvider.getInstance();
         InventorySearchRtnDTO rtnDTO = InventorySearchRtnDTO.builder()
                 .id(obj.getLong("inventoryitemid"))
                 .itemType(obj.getInt("type"))
@@ -173,7 +185,6 @@ public class InventoryService {
                 .expiration(obj.getLong("expiration"))
                 .giftFrom(obj.getString("giftFrom"))
                 .online(false)
-                .itemName(ii.getName(obj.getInt("itemid")))
                 .build();
         Long inventoryEquipmentId = obj.getLong("inventoryequipmentid");
         if (inventoryEquipmentId != null) {

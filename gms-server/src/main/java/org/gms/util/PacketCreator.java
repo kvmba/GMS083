@@ -407,10 +407,8 @@ public class PacketCreator {
         }
         if (!zeroPosition) {
             if (equip != null) {
-                if (pos < 0) {
-                    pos *= -1;
-                }
-                p.writeShort(pos > 100 ? pos - 100 : pos);
+                // Only worn cash equipment uses the -100 offset. Bag slots 101–120 stay positive.
+                p.writeShort(pos < -100 ? -pos - 100 : Math.abs(pos));
             } else {
                 p.writeByte(pos);
             }
@@ -7281,6 +7279,12 @@ public class PacketCreator {
     public static Packet storageSlotLimit() {
         OutPacket p = OutPacket.create(SendOpcode.UPDATE_STORAGE_SLOT_LIMIT);
         p.writeByte(Storage.getSlotLimit());
+        return p;
+    }
+
+    public static Packet inventorySlotLimit(Character chr) {
+        OutPacket p = OutPacket.create(SendOpcode.UPDATE_INVENTORY_SLOT_LIMIT);
+        p.writeByte(chr.getInventorySlotLimit());
         return p;
     }
 

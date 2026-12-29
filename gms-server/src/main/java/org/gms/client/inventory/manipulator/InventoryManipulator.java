@@ -509,10 +509,8 @@ public class InventoryManipulator {
 
     /** 调用方持有背包锁，直到变更按顺序入发送队列。 */
     public static void move(Client c, Inventory inv, short src, short dst, InventoryOperationBatch changes) {
-        if (src < 0 || dst < 0 || dst > inv.getSlotLimit()) {
-            return;
-        }
-        if (src == dst) {
+        int limit = inv.getSlotLimit();
+        if (src < 1 || src > limit || dst < 1 || dst > limit || src == dst) {
             c.sendPacket(PacketCreator.enableActions());
             return;
         }
@@ -703,11 +701,12 @@ public class InventoryManipulator {
         Inventory eqpInv = chr.getInventory(InventoryType.EQUIP);
         Inventory eqpdInv = chr.getInventory(InventoryType.EQUIPPED);
 
-        Equip source = (Equip) eqpdInv.getItem(src);
-        Equip target = (Equip) eqpInv.getItem(dst);
-        if (dst < 0) {
+        if (dst < 1 || dst > eqpInv.getSlotLimit()) {
+            c.sendPacket(PacketCreator.enableActions());
             return;
         }
+        Equip source = (Equip) eqpdInv.getItem(src);
+        Equip target = (Equip) eqpInv.getItem(dst);
         if (source == null) {
             return;
         }

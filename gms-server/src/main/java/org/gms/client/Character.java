@@ -52,7 +52,6 @@ import org.gms.exception.NotEnabledException;
 import org.gms.exception.BizException;
 import org.gms.exception.BizExceptionEnum;
 import org.gms.manager.ServerManager;
-import org.gms.model.dto.InventorySearchReqDTO;
 import org.gms.model.dto.InventorySearchRtnDTO;
 import org.gms.model.pojo.NewYearCardRecord;
 import org.gms.model.pojo.SkillEntry;
@@ -306,6 +305,10 @@ public class Character extends AbstractCharacterObject {
     private Client client;
     private GuildCharacter mgc = null;
     private PartyCharacter mpc = null;
+    // 同一次角色加载、商城操作和异步存档使用同一上限，配置变更在重新登录时生效。
+    @Getter
+    private final byte inventorySlotLimit = GameConfig.getServerBoolean("use_inventory_120_slots")
+            ? Inventory.MAX_SLOTS : Inventory.DEFAULT_MAX_SLOTS;
     private Inventory[] inventory;
     @Setter
     @Getter
@@ -550,11 +553,8 @@ public class Character extends AbstractCharacterObject {
         savedLocations = new SavedLocation[SavedLocationType.values().length];
 
         for (InventoryType type : InventoryType.values()) {
-            byte b = 24;
-            if (type == InventoryType.CASH) {
-                b = 96;
-            }
-            inventory[type.ordinal()] = new Inventory(this, type, b);
+            byte slots = type == InventoryType.CASH ? inventorySlotLimit : 24;
+            inventory[type.ordinal()] = new Inventory(this, type, slots);
         }
         inventory[InventoryType.CANHOLD.ordinal()] = new InventoryProof(this);
 
@@ -6314,11 +6314,13 @@ public class Character extends AbstractCharacterObject {
         if (level % 20 == 0) {
             if (GameConfig.getServerBoolean("use_add_slots_by_level")) {
                 if (!isGM()) {
+                    boolean expanded = false;
                     for (byte i = 1; i < 5; i++) {
-                        gainSlots(i, 4, true);
+                        expanded |= gainSlots(i, 4, true);
                     }
-
-                    this.yellowMessage(I18nUtil.getMessage("Character.levelUp.USE_ADD_SLOTS_BY_LEVEL", level));
+                    if (expanded) {
+                        this.yellowMessage(I18nUtil.getMessage("Character.levelUp.USE_ADD_SLOTS_BY_LEVEL", level));
+                    }
                 }
             }
             if (GameConfig.getServerBoolean("use_add_rates_by_level")) { //For the rate upgrade
@@ -6818,34 +6820,24 @@ public class Character extends AbstractCharacterObject {
         chr.getInventory(InventoryType.SETUP).setSlotLimit(charactersDO.getSetupslots());
         chr.getInventory(InventoryType.ETC).setSlotLimit(charactersDO.getEtcslots());
         short sandboxCheck = 0x0;
-        for (InventoryType inventoryType : InventoryType.values()) {
-            List<InventorySearchRtnDTO> searchRtnDTOList = inventoryService.getInventoryList(InventorySearchReqDTO.builder()
-                    .characterId(charactersDO.getId())
-                    .inventoryType(inventoryType.getType())
-                    .build());
-            for (InventorySearchRtnDTO searchRtnDTO : searchRtnDTOList) {
-                sandboxCheck |= searchRtnDTO.getFlag();
-                Item item = searchRtnDTO.toItem();
-                chr.getInventory(inventoryType).addItemFromDB(item);
-                if (item.getPetId() > -1) {
-                    Pet pet = item.getPet();
-                    if (pet != null && pet.isSummoned()) {
-                        chr.addPet(pet);
-                        // 登录时对已召唤宠物统一走同一套过滤配置加载逻辑，避免后续入口行为不一致。
-                        chr.loadPetExcludedItems(item.getPetId());
-                    }
-                    continue;
+        for (InventorySearchRtnDTO row : inventoryService.loadCharacterInventory(chr.getId(), chr.inventorySlotLimit)) {
+            InventoryType inventoryType = InventoryType.getByType(row.getInventoryType());
+            sandboxCheck |= row.getFlag();
+            Item item = row.toItem();
+            chr.getInventory(inventoryType).addItemFromDB(item);
+            if (item.getPetId() > -1) {
+                Pet pet = item.getPet();
+                if (pet != null && pet.isSummoned()) {
+                    chr.addPet(pet);
+                    chr.loadPetExcludedItems(item.getPetId());
                 }
-                if (searchRtnDTO.isEquipment() && searchRtnDTO.getInventoryEquipment().getRingId() > -1) {
-                    Ring ring = Ring.loadFromDb(searchRtnDTO.getInventoryEquipment().getRingId());
-                    if (ring == null) {
-                        continue;
-                    }
-                    if (InventoryType.EQUIPPED.equals(inventoryType)) {
-                        ring.equip();
-                    }
-                    chr.addPlayerRing(ring);
+            } else if (row.isEquipment() && row.getInventoryEquipment().getRingId() > -1) {
+                Ring ring = Ring.loadFromDb(row.getInventoryEquipment().getRingId());
+                if (ring == null) continue;
+                if (inventoryType == InventoryType.EQUIPPED) {
+                    ring.equip();
                 }
+                chr.addPlayerRing(ring);
             }
         }
         chr.commitExcludedItems();
@@ -7005,10 +6997,10 @@ public class Character extends AbstractCharacterObject {
             cdo.setMountexp(chr.getMapleMount().getExp());
             cdo.setMounttiredness(chr.getMapleMount().getTiredness());
         }
-        cdo.setEquipslots((int) chr.getSlots(0));
-        cdo.setUseslots((int) chr.getSlots(1));
-        cdo.setSetupslots((int) chr.getSlots(2));
-        cdo.setEtcslots((int) chr.getSlots(3));
+        cdo.setEquipslots((int) chr.getInventory(InventoryType.EQUIP).getStoredSlotLimit());
+        cdo.setUseslots((int) chr.getInventory(InventoryType.USE).getStoredSlotLimit());
+        cdo.setSetupslots((int) chr.getInventory(InventoryType.SETUP).getStoredSlotLimit());
+        cdo.setEtcslots((int) chr.getInventory(InventoryType.ETC).getStoredSlotLimit());
         // todo 未完成
         return cdo;
     }
@@ -7895,7 +7887,7 @@ public class Character extends AbstractCharacterObject {
                     }
                 }
 
-                ItemFactory.INVENTORY.saveItems(itemsWithType, id, con);
+                ItemFactory.INVENTORY.saveItems(itemsWithType, id, con, null, inventorySlotLimit);
 
                 if (!skills.isEmpty()) {
                     // Skills
@@ -8141,10 +8133,10 @@ public class Character extends AbstractCharacterObject {
             s.mountexp = 0;
             s.mounttiredness = 0;
         }
-        s.equipslots = getSlots(1);
-        s.useslots = getSlots(2);
-        s.setupslots = getSlots(3);
-        s.etcslots = getSlots(4);
+        s.equipslots = getInventory(InventoryType.EQUIP).getStoredSlotLimit();
+        s.useslots = getInventory(InventoryType.USE).getStoredSlotLimit();
+        s.setupslots = getInventory(InventoryType.SETUP).getStoredSlotLimit();
+        s.etcslots = getInventory(InventoryType.ETC).getStoredSlotLimit();
         s.monsterbookcover = bookCover;
         s.vanquisherStage = vanquisherStage;
         s.dojoPoints = dojoPoints;
@@ -8228,6 +8220,7 @@ public class Character extends AbstractCharacterObject {
         snap.skillmacros = macros;
 
         // ---- 背包物品（inventoryitems + inventoryequipment）----
+        snap.inventorySlotLimit = inventorySlotLimit;
         List<CharacterSnapshot.ItemInfo> invItems = new ArrayList<>();
         for (Inventory iv : inventory) {
             iv.lockInventory();
@@ -8748,12 +8741,11 @@ public class Character extends AbstractCharacterObject {
     }
 
     public byte getSlots(int type) {
-        return type == InventoryType.CASH.getType() ? 96 : inventory[type].getSlotLimit();
+        return inventory[type].getSlotLimit();
     }
 
     public boolean canGainSlots(int type, int slots) {
-        slots += inventory[type].getSlotLimit();
-        return slots <= 96;
+        return inventory[type].canGainSlots(slots);
     }
 
     public boolean gainSlots(int type, int slots) {
@@ -8761,7 +8753,7 @@ public class Character extends AbstractCharacterObject {
     }
 
     public boolean gainSlots(int type, int slots, boolean update) {
-        int newLimit = gainSlotsInternal(type, slots);
+        int newLimit = inventory[type].gainSlots(slots);
         if (newLimit != -1) {
             this.saveCharToDB();
             if (update) {
@@ -8770,21 +8762,6 @@ public class Character extends AbstractCharacterObject {
             return true;
         } else {
             return false;
-        }
-    }
-
-    private int gainSlotsInternal(int type, int slots) {
-        inventory[type].lockInventory();
-        try {
-            if (canGainSlots(type, slots)) {
-                int newLimit = inventory[type].getSlotLimit() + slots;
-                inventory[type].setSlotLimit(newLimit);
-                return newLimit;
-            } else {
-                return -1;
-            }
-        } finally {
-            inventory[type].unlockInventory();
         }
     }
 

@@ -48,12 +48,15 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public class Inventory implements Iterable<Item> {
     private static final Logger log = LoggerFactory.getLogger(Inventory.class);
+    public static final byte DEFAULT_MAX_SLOTS = 4 * 6 * 4;
+    public static final byte MAX_SLOTS = 4 * 6 * 5;
     protected final Map<Short, Item> inventory;
     protected final InventoryType type;
     protected final Lock lock = new ReentrantLock(true);
 
     protected Character owner;
     protected byte slotLimit;
+    private byte hiddenSlotLimit;
     protected boolean checked = false;
 
     public Inventory(Character mc, InventoryType type, byte slotLimit) {
@@ -63,8 +66,8 @@ public class Inventory implements Iterable<Item> {
         this.slotLimit = slotLimit;
     }
 
-    public boolean isExtendableInventory() { // not sure about cash, basing this on the previous one.
-        return !(type.equals(InventoryType.UNDEFINED) || type.equals(InventoryType.EQUIPPED) || type.equals(InventoryType.CASH));
+    public boolean isExtendableInventory() {
+        return type.isStandardInventory();
     }
 
     public boolean isEquipInventory() {
@@ -80,23 +83,63 @@ public class Inventory implements Iterable<Item> {
         }
     }
 
+    public byte getStoredSlotLimit() {
+        lock.lock();
+        try {
+            return hiddenSlotLimit == 0 ? slotLimit : hiddenSlotLimit;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean canGainSlots(int slots) {
+        lock.lock();
+        try {
+            return canResize(slots);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean canResize(int slots) {
+        if (!isExtendableInventory() || hiddenSlotLimit != 0 || slots == 0
+                || slots <= -slotLimit || slots > owner.getInventorySlotLimit() - slotLimit) {
+            return false;
+        }
+        return slots > 0 || fitsIn(slotLimit + slots);
+    }
+
+    private boolean fitsIn(int limit) {
+        for (short position : inventory.keySet()) {
+            if (position > limit) return false;
+        }
+        return true;
+    }
+
+    /** 在同一把锁下校验并更新容量，返回实际新容量，失败返回 -1。 */
+    public byte gainSlots(int slots) {
+        lock.lock();
+        try {
+            if (!canResize(slots)) {
+                return -1;
+            }
+            slotLimit += slots;
+            return slotLimit;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** 初始化或读档：原购买容量用于存档，游戏内只操作当前可见格。 */
     public void setSlotLimit(int newLimit) {
         lock.lock();
         try {
-            if (newLimit < slotLimit) {
-                List<Short> toRemove = new LinkedList<>();
-                for (Item it : list()) {
-                    if (it.getPosition() > newLimit) {
-                        toRemove.add(it.getPosition());
-                    }
-                }
-
-                for (Short slot : toRemove) {
-                    removeSlot(slot);
-                }
+            int visible = newLimit <= DEFAULT_MAX_SLOTS ? newLimit : Math.min(newLimit, owner.getInventorySlotLimit());
+            if (visible < slotLimit && !fitsIn(visible)) {
+                throw new IllegalArgumentException("Cannot shrink inventory over occupied slots");
             }
-
-            slotLimit = (byte) newLimit;
+            hiddenSlotLimit = newLimit > visible ? (byte) newLimit : 0;
+            slotLimit = (byte) visible;
         } finally {
             lock.unlock();
         }
