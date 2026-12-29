@@ -223,6 +223,8 @@ public class XMLWZData implements Data {
 
     @Override
     public Data getChildByPath(String path) {
+        // Most lookups are single field names. Avoid allocating a split array for each object.
+        if (path.indexOf('/') < 0 && !path.equals("..")) return child(path);
         String[] segments = path.split("/");
         if (segments[0].equals("..")) {
             return ((Data) getParent()).getChildByPath(path.substring(path.indexOf("/") + 1));

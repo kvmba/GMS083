@@ -148,6 +148,7 @@ public class MapleMap {
     private boolean statUpdateScheduled;
     private final List<Rectangle> areas = new ArrayList<>();
     private final List<Rope> ropes = new ArrayList<>();
+    private final List<MapTrap> traps;
     private FootholdTree footholds = null;
     private float footholdSpeed = 1.0f;
     private boolean swim;
@@ -225,7 +226,12 @@ public class MapleMap {
     private static final Lock bndLock = new ReentrantLock(true);
 
     public MapleMap(int mapid, int world, int channel, int returnMapId, float monsterRate) {
+        this(mapid, world, channel, returnMapId, monsterRate, List.of());
+    }
+
+    public MapleMap(int mapid, int world, int channel, int returnMapId, float monsterRate, List<MapTrap> traps) {
         this.mapid = mapid;
+        this.traps = List.copyOf(traps);
         this.channel = channel;
         this.world = world;
         this.returnMapId = returnMapId;
@@ -3608,6 +3614,10 @@ public class MapleMap {
 
     public List<Rope> getRopes() {
         return Collections.unmodifiableList(ropes);
+    }
+
+    public List<MapTrap> getTraps() {
+        return traps;
     }
 
     public float getFootholdSpeed() {

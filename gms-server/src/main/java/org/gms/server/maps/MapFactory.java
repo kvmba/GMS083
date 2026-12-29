@@ -162,7 +162,8 @@ public class MapFactory {
         if (mobRate != null) {
             monsterRate = (Float) mobRate.getData();
         }
-        map = new MapleMap(mapid, world, channel, DataTool.getInt("returnMap", infoData), monsterRate);
+        map = new MapleMap(mapid, world, channel, DataTool.getInt("returnMap", infoData), monsterRate,
+                MapTrap.fromMapData(mapData));
         map.setEventInstance(event);
 
         if (MapId.isNettsPyramid(mapid)) {
