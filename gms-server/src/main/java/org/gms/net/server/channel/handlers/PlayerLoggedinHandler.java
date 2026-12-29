@@ -175,8 +175,9 @@ public final class PlayerLoggedinHandler extends AbstractPacketHandler {
                     c.disconnect(true, false);
                     return;
                 }
+            } else {
+                c.setPlayer(player);
             }
-            c.setPlayer(player);
             c.setAccID(player.getAccountId());
 
             Client sourceClient = newcomer ? null : player.getClient();
@@ -233,7 +234,11 @@ public final class PlayerLoggedinHandler extends AbstractPacketHandler {
                 return;
             }
 
-            if (!newcomer) {
+            if (newcomer) {
+                // 缩容事务成功后再绑定，防止回滚后断线存档写回已缩减的背包。
+                player.persistInventoryTrim();
+                c.setPlayer(player);
+            } else {
                 c.setLanguage(sourceClient.getLanguage());
                 c.setCharacterSlots((byte) sourceClient.getCharacterSlots());
                 if (!inMemoryMigration) player.newClient(c, sourceClient, false);

@@ -6,6 +6,7 @@ import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.gms.client.*;
 import org.gms.client.Character;
+import org.gms.client.inventory.ItemFactory;
 import org.gms.client.keybind.KeyBinding;
 import org.gms.config.GameConfig;
 import org.gms.constants.game.GameConstants;
@@ -132,6 +133,12 @@ public class CharacterService {
 
     public void update(CharactersDO condition) {
         charactersMapper.update(condition);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void trimInventory(int characterId, int limit) {
+        charactersMapper.capInventorySlots(characterId, limit);
+        inventoryitemsMapper.deleteOverflowItems(characterId, ItemFactory.INVENTORY.getValue(), limit);
     }
 
     public Page<ChrOnlineListRtnDTO> getChrOnlineList(ChrOnlineListReqDTO request) {

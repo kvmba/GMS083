@@ -56,7 +56,6 @@ public class Inventory implements Iterable<Item> {
 
     protected Character owner;
     protected byte slotLimit;
-    private byte hiddenSlotLimit;
     protected boolean checked = false;
 
     public Inventory(Character mc, InventoryType type, byte slotLimit) {
@@ -83,15 +82,6 @@ public class Inventory implements Iterable<Item> {
         }
     }
 
-    public byte getStoredSlotLimit() {
-        lock.lock();
-        try {
-            return hiddenSlotLimit == 0 ? slotLimit : hiddenSlotLimit;
-        } finally {
-            lock.unlock();
-        }
-    }
-
     public boolean canGainSlots(int slots) {
         lock.lock();
         try {
@@ -102,7 +92,7 @@ public class Inventory implements Iterable<Item> {
     }
 
     private boolean canResize(int slots) {
-        if (!isExtendableInventory() || hiddenSlotLimit != 0 || slots == 0
+        if (!isExtendableInventory() || slots == 0
                 || slots <= -slotLimit || slots > owner.getInventorySlotLimit() - slotLimit) {
             return false;
         }
@@ -130,16 +120,14 @@ public class Inventory implements Iterable<Item> {
         }
     }
 
-    /** 初始化或读档：原购买容量用于存档，游戏内只操作当前可见格。 */
     public void setSlotLimit(int newLimit) {
         lock.lock();
         try {
-            int visible = newLimit <= DEFAULT_MAX_SLOTS ? newLimit : Math.min(newLimit, owner.getInventorySlotLimit());
-            if (visible < slotLimit && !fitsIn(visible)) {
+            if (newLimit > DEFAULT_MAX_SLOTS) newLimit = Math.min(newLimit, owner.getInventorySlotLimit());
+            if (newLimit < slotLimit && !fitsIn(newLimit)) {
                 throw new IllegalArgumentException("Cannot shrink inventory over occupied slots");
             }
-            hiddenSlotLimit = newLimit > visible ? (byte) newLimit : 0;
-            slotLimit = (byte) visible;
+            slotLimit = (byte) newLimit;
         } finally {
             lock.unlock();
         }

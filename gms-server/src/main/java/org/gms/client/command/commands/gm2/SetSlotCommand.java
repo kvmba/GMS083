@@ -48,7 +48,7 @@ public class SetSlotCommand extends Command {
             player.yellowMessage(I18nUtil.getMessage("SetSlotCommand.message2"));
             return;
         }
-        // 先检查四栏，避免遇到已占用或隐藏的格子时只修改了部分背包。
+        // 先检查四栏，避免遇到已占用的格子时只修改了部分背包。
         for (int i = 1; i <= 4; i++) {
             int delta = slots - player.getSlots(i);
             if (delta != 0 && !player.canGainSlots(i, delta)) {

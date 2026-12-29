@@ -222,7 +222,7 @@ public final class CharacterSnapshotService {
             InventoryType type = SnapshotCodecs.toInventoryType(info.inventorytype);
             items.add(new Pair<>(SnapshotCodecs.decodeItem(info), type));
         }
-        ItemFactory.INVENTORY.saveItems(items, snap.charId, con, null, snap.inventorySlotLimit);
+        ItemFactory.INVENTORY.saveItems(items, snap.charId, con);
     }
 
     private static void restoreSkills(Connection con, CharacterSnapshot snap) throws SQLException {

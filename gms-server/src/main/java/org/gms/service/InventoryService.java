@@ -5,7 +5,9 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.core.row.Row;
 import lombok.AllArgsConstructor;
 import org.gms.client.Character;
+import org.gms.client.Ring;
 import org.gms.client.inventory.*;
+import org.gms.constants.inventory.ItemConstants;
 import org.gms.dao.entity.CharactersDO;
 import org.gms.dao.entity.InventoryequipmentDO;
 import org.gms.dao.entity.InventoryitemsDO;
@@ -88,13 +90,45 @@ public class InventoryService {
                 .and(INVENTORYITEMS_D_O.CHARACTERID.eq(characterId));
     }
 
-    /** 登录只读取当前上限内的物品，负数的穿戴位置始终保留。 */
-    public List<InventorySearchRtnDTO> loadCharacterInventory(int characterId, int slotLimit) {
-        List<Row> rows = inventoryitemsMapper.selectListByQueryAs(inventoryQuery(characterId)
-                .and(INVENTORYITEMS_D_O.POSITION.le(slotLimit)), Row.class);
-        List<InventorySearchRtnDTO> items = new ArrayList<>(rows.size());
-        for (Row row : rows) items.add(buildByDb(row));
-        return items;
+    /** 加载当前上限内的物品，返回频道登录成功后是否需要清理超出的容量或物品。 */
+    public boolean loadCharacterInventory(Character chr, CharactersDO stored) {
+        boolean trim = loadSlotLimit(chr, InventoryType.EQUIP, stored.getEquipslots());
+        trim |= loadSlotLimit(chr, InventoryType.USE, stored.getUseslots());
+        trim |= loadSlotLimit(chr, InventoryType.SETUP, stored.getSetupslots());
+        trim |= loadSlotLimit(chr, InventoryType.ETC, stored.getEtcslots());
+        short sandboxCheck = 0;
+        for (Row row : inventoryitemsMapper.selectListByQueryAs(inventoryQuery(chr.getId()), Row.class)) {
+            // 现金栏没有已购容量字段，必须同时检查物品位置。负数穿戴位始终保留。
+            if (row.getInt("position") > chr.getInventorySlotLimit()) {
+                trim = true;
+                continue;
+            }
+            InventorySearchRtnDTO data = buildByDb(row);
+            InventoryType type = InventoryType.getByType(data.getInventoryType());
+            sandboxCheck |= data.getFlag();
+            Item item = data.toItem();
+            chr.getInventory(type).addItemFromDB(item);
+            if (item.getPetId() > -1) {
+                Pet pet = item.getPet();
+                if (pet != null && pet.isSummoned()) {
+                    chr.addPet(pet);
+                    chr.loadPetExcludedItems(item.getPetId());
+                }
+            } else if (data.isEquipment() && data.getInventoryEquipment().getRingId() > -1) {
+                Ring ring = Ring.loadFromDb(data.getInventoryEquipment().getRingId());
+                if (ring == null) continue;
+                if (type == InventoryType.EQUIPPED) ring.equip();
+                chr.addPlayerRing(ring);
+            }
+        }
+        chr.commitExcludedItems();
+        if ((sandboxCheck & ItemConstants.SANDBOX) == ItemConstants.SANDBOX) chr.setHasSandboxItem();
+        return trim;
+    }
+
+    private static boolean loadSlotLimit(Character chr, InventoryType type, int slots) {
+        chr.getInventory(type).setSlotLimit(slots);
+        return slots > chr.getInventorySlotLimit();
     }
 
     public List<InventorySearchRtnDTO> getInventoryList(InventorySearchReqDTO data) {

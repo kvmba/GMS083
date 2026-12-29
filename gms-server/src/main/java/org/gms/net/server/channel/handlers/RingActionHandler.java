@@ -225,7 +225,9 @@ public final class RingActionHandler extends AbstractPacketHandler {
     }
 
     private static void resetRingId(Character player) {
-        int ringitemid = player.getMarriageRing().getItemId();
+        Ring ring = player.getMarriageRing();
+        if (ring == null) return;
+        int ringitemid = ring.getItemId();
 
         Item it = player.getInventory(InventoryType.EQUIP).findById(ringitemid);
         if (it == null) {

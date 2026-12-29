@@ -5,6 +5,7 @@ import com.mybatisflex.core.row.Row;
 import io.netty.buffer.Unpooled;
 import org.gms.client.Character;
 import org.gms.client.Client;
+import org.gms.client.Ring;
 import org.gms.client.command.commands.gm2.SetSlotCommand;
 import org.gms.client.inventory.Equip;
 import org.gms.client.inventory.Inventory;
@@ -15,6 +16,7 @@ import org.gms.client.inventory.MerchantStorage;
 import org.gms.client.inventory.manipulator.InventoryManipulator;
 import org.gms.client.snapshot.CharacterSnapshot;
 import org.gms.config.GameConfig;
+import org.gms.dao.entity.CharactersDO;
 import org.gms.dao.entity.GameConfigDO;
 import org.gms.dao.entity.ModifiedCashItemDO;
 import org.gms.dao.mapper.InventoryitemsMapper;
@@ -23,10 +25,15 @@ import org.gms.net.opcodes.SendOpcode;
 import org.gms.net.packet.ByteBufInPacket;
 import org.gms.net.packet.OutPacket;
 import org.gms.net.packet.Packet;
+import org.gms.net.server.Server;
 import org.gms.net.server.channel.handlers.CashOperationHandler;
+import org.gms.net.server.channel.handlers.PlayerLoggedinHandler;
+import org.gms.net.server.channel.handlers.RingActionHandler;
+import org.gms.net.server.coordinator.session.SessionCoordinator;
 import org.gms.property.ServiceProperty;
 import org.gms.server.CashShop;
 import org.gms.server.ItemInformationProvider;
+import org.gms.server.quest.medal.OutstandingCitizenMedal;
 import org.gms.service.CharacterSnapshotService;
 import org.gms.service.ConfigService;
 import org.gms.service.InventoryService;
@@ -38,6 +45,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.stubbing.Answer;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.MessageSource;
 
@@ -145,45 +153,125 @@ class InventoryExpansionTest {
         var capture = Character.class.getDeclaredMethod("captureSaveSnapshot");
         capture.setAccessible(true);
         CharacterSnapshot snapshot = (CharacterSnapshot) capture.invoke(player);
-        assertEquals(limit, snapshot.inventorySlotLimit);
-        assertEquals(120, snapshot.stats.equipslots);
-        assertEquals(100, snapshot.stats.useslots);
+        assertEquals(limit, snapshot.stats.equipslots);
+        assertEquals(expanded ? 100 : 96, snapshot.stats.useslots);
         assertEquals(44, snapshot.stats.setupslots);
-        assertEquals(116, snapshot.stats.etcslots);
+        assertEquals(expanded ? 116 : 96, snapshot.stats.etcslots);
+        CharactersDO stored = Character.toCharactersDO(player);
+        assertEquals(snapshot.stats.equipslots, stored.getEquipslots());
+        assertEquals(snapshot.stats.useslots, stored.getUseslots());
+        assertEquals(snapshot.stats.setupslots, stored.getSetupslots());
+        assertEquals(snapshot.stats.etcslots, stored.getEtcslots());
         Connection db = mock(Connection.class, RETURNS_DEEP_STUBS);
         PreparedStatement delete = mock(PreparedStatement.class);
         when(db.prepareStatement(startsWith("UPDATE characters")).executeUpdate()).thenReturn(1);
-        when(db.prepareStatement(contains("`inventoryitems`.`position` <= ?"))).thenReturn(delete);
+        when(db.prepareStatement(startsWith("DELETE `inventoryitems`, `inventoryequipment`"))).thenReturn(delete);
         CharacterSnapshotService.save(db, snapshot);
         verify(delete).setInt(1, ItemFactory.INVENTORY.getValue());
-        verify(delete).setInt(3, limit);
+        verify(delete, never()).setInt(eq(3), anyInt());
         verify(delete).executeUpdate();
     }
 
-    @Test
-    void loginFiltersAtTheDatabaseBeforeBuildingItems() {
+    @ParameterizedTest
+    @CsvSource({"false,120,96,true", "false,96,97,true", "false,100,120,true", "false,96,96,false",
+            "false,24,96,false", "true,120,120,false"})
+    void loginDetectsExcessCapacityAndCashOnlyOverflow(boolean enabled, int owned, int cashSlot, boolean trim) {
+        GameConfig.add(config(enabled));
+        Character player = new Character();
+        player.setId(71);
+        CharactersDO stored = CharactersDO.builder().equipslots(owned).useslots(24).setupslots(40).etcslots(96).build();
         InventoryitemsMapper mapper = mock(InventoryitemsMapper.class);
+        Row cash = inventoryRow(InventoryType.CASH, 5_010_000, cashSlot);
+        Row worn = inventoryRow(InventoryType.EQUIPPED, 1_000_000, -101);
+        worn.put("inventoryequipmentid", 1L);
+        worn.put("ringid", -1);
+        when(mapper.selectListByQueryAs(any(QueryWrapper.class), eq(Row.class))).thenReturn(List.of(cash, worn));
         InventoryService service = new InventoryService(mapper, null, null, null, null);
-        service.loadCharacterInventory(71, 96);
-        service.loadCharacterInventory(71, 120);
-        ArgumentCaptor<QueryWrapper> queries = ArgumentCaptor.forClass(QueryWrapper.class);
-        verify(mapper, times(2)).selectListByQueryAs(queries.capture(), eq(Row.class));
-        for (int i = 0; i < 2; i++) {
-            String sql = queries.getAllValues().get(i).toSQL().replace("`", "").toLowerCase(Locale.ROOT);
-            assertTrue(sql.contains("characterid = 71"), sql);
-            assertTrue(sql.contains("position <= " + (i == 0 ? 96 : 120)), sql);
-        }
+        assertEquals(trim, service.loadCharacterInventory(player, stored));
+        assertEquals(enabled ? owned : Math.min(owned, 96), player.getSlots(1));
+        assertEquals(24, player.getSlots(2));
+        assertEquals(40, player.getSlots(3));
+        assertEquals(96, player.getSlots(4));
+        assertNotNull(player.getInventory(InventoryType.EQUIPPED).getItem((short) -101));
+        assertEquals(enabled || cashSlot <= 96, player.getInventory(InventoryType.CASH).getItem((short) cashSlot) != null);
+        ArgumentCaptor<QueryWrapper> query = ArgumentCaptor.forClass(QueryWrapper.class);
+        verify(mapper).selectListByQueryAs(query.capture(), eq(Row.class));
+        verifyNoMoreInteractions(mapper);
+        String sql = query.getValue().toSQL().replace("`", "").toLowerCase(Locale.ROOT);
+        assertTrue(sql.contains("characterid = 71"), sql);
+        assertTrue(sql.contains("type = " + ItemFactory.INVENTORY.getValue()), sql);
+        assertFalse(sql.contains("position <="), sql);
+    }
+
+    private static Row inventoryRow(InventoryType type, int itemId, int position) {
+        Row row = new Row();
+        row.put("inventorytype", type.getType());
+        row.put("itemid", itemId);
+        row.put("position", position);
+        row.put("quantity", 1);
+        row.put("petid", -1);
+        row.put("flag", 0);
+        row.put("expiration", -1L);
+        return row;
     }
 
     @Test
-    void merchantSaveOnlyReplacesVisibleSlotsOfTheTradedTab() throws SQLException {
+    void failedTrimDoesNotBindTheReducedInventoryForDisconnectSave() {
+        Client client = mock(Client.class);
+        Character player = mock(Character.class);
+        Server host = mock(Server.class, RETURNS_DEEP_STUBS);
+        SessionCoordinator sessions = mock(SessionCoordinator.class, RETURNS_DEEP_STUBS);
+        when(client.tryacquireClient()).thenReturn(true);
+        when(client.getLoginState()).thenReturn(Client.LOGIN_SERVER_TRANSITION);
+        when(client.getAccID()).thenReturn(33);
+        when(player.getAccountId()).thenReturn(33);
+        when(host.validateCharacteridInTransition(client, 71)).thenReturn(true);
+        when(host.getWorld(0).getPlayerStorage().getCharacterById(71)).thenReturn(null);
+        doThrow(new IllegalStateException("trim rolled back")).when(player).persistInventoryTrim();
+        when(client.updateLoginState(Client.LOGIN_LOGGEDIN)).thenReturn(true);
+        var request = Unpooled.buffer().writeIntLE(71);
+        try (var servers = mockStatic(Server.class); var coordinator = mockStatic(SessionCoordinator.class);
+             var characters = mockStatic(Character.class)) {
+            servers.when(Server::getInstance).thenReturn(host);
+            coordinator.when(SessionCoordinator::getInstance).thenReturn(sessions);
+            characters.when(() -> Character.loadCharFromDB(71, client, true)).thenReturn(player);
+            new PlayerLoggedinHandler(mock(NoteService.class)).handlePacket(new ByteBufInPacket(request), client);
+        } finally {
+            request.release();
+        }
+        var order = inOrder(client, player);
+        order.verify(client).updateLoginState(Client.LOGIN_LOGGEDIN);
+        order.verify(player).persistInventoryTrim();
+        order.verify(client).disconnect(true, false);
+        verify(client, never()).setPlayer(player);
+    }
+
+    @Test
+    void divorceCompletesWhenTheOnlinePartnersRingWasDiscarded() {
+        Character player = mock(Character.class, RETURNS_DEEP_STUBS);
+        Character partner = mock(Character.class);
+        when(player.getPartnerId()).thenReturn(72);
+        when(player.getClient().getWorldServer().getPlayerStorage().getCharacterById(72)).thenReturn(partner);
+        Equip ring = new Equip(1_112_803, (short) 1);
+        ring.setRingId(333);
+        when(player.getMarriageRing().getItemId()).thenReturn(ring.getItemId());
+        when(player.getInventory(InventoryType.EQUIP).findById(ring.getItemId())).thenReturn(ring);
+        try (var rings = mockStatic(Ring.class); var names = mockStatic(Character.class);
+             var medals = mockStatic(OutstandingCitizenMedal.class)) {
+            RingActionHandler.breakMarriageRing(player, ring.getItemId());
+        }
+        verify(partner).setPartnerId(-1);
+        verify(player).setPartnerId(-1);
+        assertEquals(-1, ring.getRingId());
+    }
+
+    @Test
+    void merchantSaveReplacesOnlyTheTradedTab() throws SQLException {
         Character player = new Character();
         Inventory inventory = player.getInventory(InventoryType.USE);
-        inventory.setSlotLimit(120);
-        GameConfig.add(config(true));
         Connection db = mock(Connection.class, RETURNS_DEEP_STUBS);
         PreparedStatement delete = mock(PreparedStatement.class);
-        when(db.prepareStatement(contains("`inventoryitems`.`position` <= ? AND inventorytype IN (2)"))).thenReturn(delete);
+        when(db.prepareStatement(endsWith("`characterid` = ? AND inventorytype IN (2)"))).thenReturn(delete);
         try (var connections = mockStatic(DatabaseConnection.class)) {
             connections.when(DatabaseConnection::getConnection).thenReturn(db);
             try (MerchantStorage storage = new MerchantStorage()) {
@@ -191,33 +279,36 @@ class InventoryExpansionTest {
                 storage.commit();
             }
         }
-        verify(delete).setInt(3, 96);
+        verify(delete).setInt(1, ItemFactory.INVENTORY.getValue());
         verify(delete).executeUpdate();
     }
 
     @Test
-    void setSlotCommandDoesNotPartiallyResizeOrReportSuccessWhenHiddenSlotsExist() {
+    void setSlotCommandDoesNotPartiallyResizeOverOccupiedSlots() {
         Client client = mock(Client.class);
         Character player = spy(new Character());
         when(client.getPlayer()).thenReturn(player);
         doNothing().when(player).yellowMessage(anyString());
-        player.getInventory(InventoryType.ETC).setSlotLimit(120);
+        Inventory etc = player.getInventory(InventoryType.ETC);
+        etc.setSlotLimit(96);
+        etc.addItemFromDB(new Item(4_000_000, (short) 96, (short) 1));
         var command = new SetSlotCommand();
         command.execute(client, new String[]{"120"});
         command.execute(client, new String[]{"48"});
         verify(player, never()).gainSlots(anyInt(), anyInt(), anyBoolean());
         String failure = I18nUtil.getMessage("SetSlotCommand.message4", (byte) 96);
         verify(player, times(2)).yellowMessage(failure);
-        assertEquals(120, player.getInventory(InventoryType.ETC).getStoredSlotLimit());
+        assertEquals(96, etc.getSlotLimit());
     }
 
     @Test
-    void shrinkingDoesNotDiscardOccupiedOrHiddenSlots() {
+    void trimmedCapacityDoesNotBlockFurtherResizingAndOccupiedSlotsRemainProtected() {
         Character player = new Character();
         Inventory tab = player.getInventory(InventoryType.USE);
         tab.setSlotLimit(120);
-        assertEquals(-1, tab.gainSlots(-4));
-        assertEquals(120, tab.getStoredSlotLimit());
+        assertEquals(96, tab.getSlotLimit());
+        assertEquals(92, tab.gainSlots(-4));
+        assertEquals(96, tab.gainSlots(4));
         Inventory other = player.getInventory(InventoryType.ETC);
         Item item = new Item(4_000_000, (short) 21, (short) 1);
         other.addItemFromDB(item);
@@ -290,7 +381,7 @@ class InventoryExpansionTest {
         Client client = mock(Client.class);
         Character player = mock(Character.class);
         CashShop shop = mock(CashShop.class);
-        Inventory inventory = new Inventory(player, InventoryType.USE, owned);
+        Inventory inventory = spy(new Inventory(player, InventoryType.USE, owned));
         when(client.getPlayer()).thenReturn(player);
         when(client.tryacquireClient()).thenReturn(true);
         when(player.getCashShop()).thenReturn(shop);
@@ -298,6 +389,22 @@ class InventoryExpansionTest {
         when(player.getInventory(InventoryType.USE)).thenReturn(inventory);
         when(shop.isOpened()).thenReturn(true);
         when(shop.getCash(1)).thenReturn(balance);
+        // captureSaveSnapshot 同步在角色上，发放和扣费都必须持有同一把锁。
+        doAnswer(call -> {
+            assertTrue(Thread.holdsLock(player));
+            return call.callRealMethod();
+        }).when(inventory).gainSlots(anyInt());
+        Answer<Void> charge = call -> {
+            assertTrue(Thread.holdsLock(player));
+            assertEquals(expected, inventory.getSlotLimit());
+            return null;
+        };
+        doAnswer(charge).when(shop).gainCash(anyInt(), anyInt());
+        doAnswer(charge).when(shop).gainCash(anyInt(), any(ModifiedCashItemDO.class), anyInt());
+        doAnswer(call -> {
+            assertFalse(Thread.holdsLock(player));
+            return null;
+        }).when(player).saveCharToDB();
         ModifiedCashItemDO item = ModifiedCashItemDO.builder().sn(50200094).itemId(9112000).price(6800).onSale(1).build();
         var request = Unpooled.buffer().writeByte(6).writeByte(0).writeIntLE(1).writeByte(mode);
         if (mode == 0) {

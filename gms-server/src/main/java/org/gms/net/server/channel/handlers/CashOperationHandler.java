@@ -190,13 +190,9 @@ public final class CashOperationHandler extends AbstractPacketHandler {
                     int type;
                     if (mode == 0) {
                         type = p.readByte();
-                        if (cs.getCash(cash) < buttonPrice) {
-                            c.enableCSActions();
-                            return;
-                        }
                     } else if (mode == 1) {
                         item = CashItemFactory.getItem(p.readInt());
-                        if (!canBuy(chr, item, cs.getCash(cash))) {
+                        if (item == null) {
                             c.enableCSActions();
                             return;
                         }
@@ -210,15 +206,24 @@ public final class CashOperationHandler extends AbstractPacketHandler {
                         return;
                     }
                     Inventory inventory = chr.getInventory(InventoryType.getByType((byte) type));
-                    byte newLimit = inventory.gainSlots(item == null ? 4 : 8);
+                    byte newLimit = -1;
+                    // 与角色存档快照共用锁，避免只保存扩容或扣费之一。
+                    synchronized (chr) {
+                        int balance = cs.getCash(cash);
+                        if (item == null ? balance >= buttonPrice : canBuy(chr, item, balance)) {
+                            newLimit = inventory.gainSlots(item == null ? 4 : 8);
+                        }
+                        if (newLimit != -1) {
+                            if (item == null) {
+                                cs.gainCash(cash, -buttonPrice);
+                            } else {
+                                cs.gainCash(cash, item, chr.getWorld());
+                            }
+                        }
+                    }
                     if (newLimit == -1) {
                         c.enableCSActions();
                         return;
-                    }
-                    if (item == null) {
-                        cs.gainCash(cash, -buttonPrice);
-                    } else {
-                        cs.gainCash(cash, item, chr.getWorld());
                     }
                     chr.saveCharToDB();
                     c.sendPacket(PacketCreator.showBoughtInventorySlots(type, newLimit));

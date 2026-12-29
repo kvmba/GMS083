@@ -52,7 +52,6 @@ import org.gms.exception.NotEnabledException;
 import org.gms.exception.BizException;
 import org.gms.exception.BizExceptionEnum;
 import org.gms.manager.ServerManager;
-import org.gms.model.dto.InventorySearchRtnDTO;
 import org.gms.model.pojo.NewYearCardRecord;
 import org.gms.model.pojo.SkillEntry;
 import org.gms.net.packet.Packet;
@@ -309,6 +308,7 @@ public class Character extends AbstractCharacterObject {
     @Getter
     private final byte inventorySlotLimit = GameConfig.getServerBoolean("use_inventory_120_slots")
             ? Inventory.MAX_SLOTS : Inventory.DEFAULT_MAX_SLOTS;
+    private boolean inventoryTrimPending;
     private Inventory[] inventory;
     @Setter
     @Getter
@@ -6743,6 +6743,14 @@ public class Character extends AbstractCharacterObject {
         updateRemainingSp(remainingSp, GameConstants.getSkillBook(job.getId()));
     }
 
+    /** 选角预览也会读档，只有成功进入频道的角色才永久丢弃超出上限的格子和物品。 */
+    public void persistInventoryTrim() {
+        if (inventoryTrimPending) {
+            characterService.trimInventory(id, inventorySlotLimit);
+            inventoryTrimPending = false;
+        }
+    }
+
     public static Character fromCharactersDO(CharactersDO charactersDO, Client client) {
         Character chr = new Character();
         chr.setClient(client);
@@ -6815,35 +6823,7 @@ public class Character extends AbstractCharacterObject {
         chr.setBuddylist(new BuddyList(charactersDO.getBuddyCapacity()));
         chr.setLastExpGainTime(charactersDO.getLastExpGainTime().getTime());
         chr.setCanRecvPartySearchInvite(charactersDO.getPartySearch());
-        chr.getInventory(InventoryType.EQUIP).setSlotLimit(charactersDO.getEquipslots());
-        chr.getInventory(InventoryType.USE).setSlotLimit(charactersDO.getUseslots());
-        chr.getInventory(InventoryType.SETUP).setSlotLimit(charactersDO.getSetupslots());
-        chr.getInventory(InventoryType.ETC).setSlotLimit(charactersDO.getEtcslots());
-        short sandboxCheck = 0x0;
-        for (InventorySearchRtnDTO row : inventoryService.loadCharacterInventory(chr.getId(), chr.inventorySlotLimit)) {
-            InventoryType inventoryType = InventoryType.getByType(row.getInventoryType());
-            sandboxCheck |= row.getFlag();
-            Item item = row.toItem();
-            chr.getInventory(inventoryType).addItemFromDB(item);
-            if (item.getPetId() > -1) {
-                Pet pet = item.getPet();
-                if (pet != null && pet.isSummoned()) {
-                    chr.addPet(pet);
-                    chr.loadPetExcludedItems(item.getPetId());
-                }
-            } else if (row.isEquipment() && row.getInventoryEquipment().getRingId() > -1) {
-                Ring ring = Ring.loadFromDb(row.getInventoryEquipment().getRingId());
-                if (ring == null) continue;
-                if (inventoryType == InventoryType.EQUIPPED) {
-                    ring.equip();
-                }
-                chr.addPlayerRing(ring);
-            }
-        }
-        chr.commitExcludedItems();
-        if ((sandboxCheck & ItemConstants.SANDBOX) == ItemConstants.SANDBOX) {
-            chr.setHasSandboxItem();
-        }
+        chr.inventoryTrimPending = inventoryService.loadCharacterInventory(chr, charactersDO);
         chr.setPartnerId(charactersDO.getPartnerId());
         chr.setMarriageItemId(charactersDO.getMarriageItemId());
         World world = Server.getInstance().getWorld(charactersDO.getWorld());
@@ -6997,10 +6977,10 @@ public class Character extends AbstractCharacterObject {
             cdo.setMountexp(chr.getMapleMount().getExp());
             cdo.setMounttiredness(chr.getMapleMount().getTiredness());
         }
-        cdo.setEquipslots((int) chr.getInventory(InventoryType.EQUIP).getStoredSlotLimit());
-        cdo.setUseslots((int) chr.getInventory(InventoryType.USE).getStoredSlotLimit());
-        cdo.setSetupslots((int) chr.getInventory(InventoryType.SETUP).getStoredSlotLimit());
-        cdo.setEtcslots((int) chr.getInventory(InventoryType.ETC).getStoredSlotLimit());
+        cdo.setEquipslots((int) chr.getSlots(1));
+        cdo.setUseslots((int) chr.getSlots(2));
+        cdo.setSetupslots((int) chr.getSlots(3));
+        cdo.setEtcslots((int) chr.getSlots(4));
         // todo 未完成
         return cdo;
     }
@@ -7887,7 +7867,7 @@ public class Character extends AbstractCharacterObject {
                     }
                 }
 
-                ItemFactory.INVENTORY.saveItems(itemsWithType, id, con, null, inventorySlotLimit);
+                ItemFactory.INVENTORY.saveItems(itemsWithType, id, con);
 
                 if (!skills.isEmpty()) {
                     // Skills
@@ -8133,10 +8113,10 @@ public class Character extends AbstractCharacterObject {
             s.mountexp = 0;
             s.mounttiredness = 0;
         }
-        s.equipslots = getInventory(InventoryType.EQUIP).getStoredSlotLimit();
-        s.useslots = getInventory(InventoryType.USE).getStoredSlotLimit();
-        s.setupslots = getInventory(InventoryType.SETUP).getStoredSlotLimit();
-        s.etcslots = getInventory(InventoryType.ETC).getStoredSlotLimit();
+        s.equipslots = getSlots(1);
+        s.useslots = getSlots(2);
+        s.setupslots = getSlots(3);
+        s.etcslots = getSlots(4);
         s.monsterbookcover = bookCover;
         s.vanquisherStage = vanquisherStage;
         s.dojoPoints = dojoPoints;
@@ -8220,7 +8200,6 @@ public class Character extends AbstractCharacterObject {
         snap.skillmacros = macros;
 
         // ---- 背包物品（inventoryitems + inventoryequipment）----
-        snap.inventorySlotLimit = inventorySlotLimit;
         List<CharacterSnapshot.ItemInfo> invItems = new ArrayList<>();
         for (Inventory iv : inventory) {
             iv.lockInventory();
