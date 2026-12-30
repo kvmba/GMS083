@@ -36,6 +36,7 @@ public class Summon extends AbstractAnimatedMapObject {
     private final byte skillLevel;
     private final int skill;
     private int hp;
+    private int footholdId;
     private final SummonMovementType movementType;
 
     public Summon(Character owner, int skill, Point pos, SummonMovementType movementType) {
@@ -78,6 +79,16 @@ public class Summon extends AbstractAnimatedMapObject {
 
     public SummonMovementType getMovementType() {
         return movementType;
+    }
+
+    // 固定召唤物没有后续移动包，放置时记录自身所在平台，供首次广播和后进图的玩家共用。
+    void bindFoothold(FootholdTree footholds) {
+        footholdId = movementType == SummonMovementType.STATIONARY && footholds != null
+                ? footholds.standingFootholdId(getPosition()) : 0;
+    }
+
+    public int getFootholdId() {
+        return footholdId;
     }
 
     public boolean isStationary() {

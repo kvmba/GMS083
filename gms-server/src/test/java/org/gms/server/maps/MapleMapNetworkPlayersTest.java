@@ -8,6 +8,12 @@ import org.gms.client.inventory.Pet;
 import org.gms.config.GameConfig;
 import org.gms.constants.id.MapId;
 import org.gms.constants.id.MobId;
+import org.gms.constants.skills.Bishop;
+import org.gms.constants.skills.Corsair;
+import org.gms.constants.skills.Outlaw;
+import org.gms.constants.skills.Ranger;
+import org.gms.constants.skills.Sniper;
+import org.gms.constants.skills.WindArcher;
 import org.gms.manager.ServerManager;
 import org.gms.net.opcodes.SendOpcode;
 import org.gms.net.packet.Packet;
@@ -203,6 +209,86 @@ class MapleMapNetworkPlayersTest {
             door.sendDestroyData(client, true);
             assertTrue(written.isEmpty());
         }
+    }
+
+    private static Summon summon(int skill, Point position, SummonMovementType movement) {
+        Character owner = mock(Character.class);
+        when(owner.getSkillLevel(any())).thenReturn((byte) 1);
+        return new Summon(owner, skill, position, movement);
+    }
+
+    @ParameterizedTest
+    @CsvSource({Outlaw.OCTOPUS + ", 59", Corsair.WRATH_OF_THE_OCTOPI + ", 60",
+            Ranger.PUPPET + ", 59", Sniper.PUPPET + ", 59", WindArcher.PUPPET + ", 59"})
+    void stationarySummonUsesItsOwnPlatformOnSpawnAndLateEntry(int skill, int y) {
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        map.setOnFirstUserEnter("");
+        map.setOnUserEnter("");
+        FootholdTree ground = new FootholdTree(new Point(), new Point(200, 200));
+        ground.insert(new Foothold(new Point(0, 150), new Point(200, 150), 7));
+        ground.insert(new Foothold(new Point(100, 0), new Point(100, 100), 8));
+        Foothold slope = new Foothold(new Point(0, 100), new Point(200, 20), 0x123);
+        ground.insert(slope);
+        map.setFootholds(ground);
+        assertEquals(60, slope.calculateFooting(100));
+        Summon placed = summon(skill, new Point(100, y), SummonMovementType.STATIONARY);
+        placed.setStance(1);
+        when(placed.getOwner().getPosition()).thenReturn(new Point(100, 150));
+
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
+        var context = mock(ChannelHandlerContext.class, RETURNS_DEEP_STUBS);
+        when(context.channel().eventLoop().inEventLoop()).thenReturn(true);
+        var written = new ArrayList<Packet>();
+        try (var servers = mockStatic(Server.class);
+             var timers = mockStatic(TimerManager.class);
+             var configs = mockStatic(GameConfig.class)) {
+            servers.when(Server::getInstance).thenReturn(server);
+            timers.when(TimerManager::getInstance).thenReturn(mock(TimerManager.class));
+            Client client = connectedClient(server, context, written);
+            enterPlayer(client, map, 42);
+            written.clear();
+            map.spawnSummon(placed);
+            placed.sendSpawnData(client);
+            assertEquals(2, written.size());
+            for (int i = 0; i < written.size(); i++) {
+                ByteBuffer p = ByteBuffer.wrap(written.get(i).getBytes()).order(ByteOrder.LITTLE_ENDIAN);
+                assertEquals(SendOpcode.SPAWN_SPECIAL_MAPOBJECT.getValue(), p.getShort());
+                assertEquals(skill, p.getInt(10));
+                assertEquals(y, p.getShort(18));
+                assertEquals(1, p.get(20)); // stance
+                assertEquals(0x123, p.getShort(21));
+                assertEquals(0, p.get(23)); // stationary
+                assertEquals(placed.isPuppet() ? 0 : 1, p.get(24));
+                assertEquals(i, p.get(25)); // only the first spawn plays the animation
+            }
+        }
+    }
+
+    @Test
+    void flyingAndUnsupportedSummonsNeverBindToAFoothold() {
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        FootholdTree ground = new FootholdTree(new Point(), new Point(200, 200));
+        ground.insert(new Foothold(new Point(0, 100), new Point(200, 100), 17));
+        map.setFootholds(ground);
+        Point at = new Point(100, 100);
+        for (Summon other : List.of(summon(Outlaw.GAVIOTA, at, SummonMovementType.CIRCLE_FOLLOW),
+                summon(Bishop.BAHAMUT, at, SummonMovementType.FOLLOW))) {
+            map.spawnSummon(other);
+            assertEquals(0, spawnFoothold(other));
+        }
+
+        Summon turret = summon(Outlaw.OCTOPUS, at, SummonMovementType.STATIONARY);
+        map.spawnSummon(turret);
+        assertEquals(17, spawnFoothold(turret));
+        map.removeMapObject(turret);
+        turret.setPosition(new Point(100, 40));
+        map.spawnSummon(turret);
+        assertEquals(0, spawnFoothold(turret));
+    }
+
+    private static int spawnFoothold(Summon summon) {
+        return ByteBuffer.wrap(PacketCreator.spawnSummon(summon, false).getBytes())
+                .order(ByteOrder.LITTLE_ENDIAN).getShort(21);
     }
 
     @ParameterizedTest

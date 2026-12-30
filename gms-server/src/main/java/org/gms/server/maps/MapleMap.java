@@ -2341,6 +2341,7 @@ public class MapleMap {
     }
 
     public void spawnSummon(final Summon summon) {
+        summon.bindFoothold(footholds);
         spawnAndAddRangedMapObject(summon, c -> c.sendPacket(PacketCreator.spawnSummon(summon, true)), null);
     }
 

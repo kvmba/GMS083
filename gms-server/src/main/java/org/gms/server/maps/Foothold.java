@@ -60,14 +60,12 @@ public class Foothold implements Comparable<Foothold> {
         return p2.y;
     }
 
-    // XXX may need more precision
+    // 和客户端放置召唤物时一致，先乘再整除，避免把缓坡的斜率截成 0。
     public int calculateFooting(int x) {
         if (p1.y == p2.y) {
             return p2.y; // y at both ends is the same
         }
-        int slope = (p1.y - p2.y) / (p1.x - p2.x);
-        int intercept = p1.y - (slope * p1.x);
-        return (slope * x) + intercept;
+        return p1.y + (int) ((long) (x - p1.x) * (p2.y - p1.y) / (p2.x - p1.x));
     }
 
     @Override

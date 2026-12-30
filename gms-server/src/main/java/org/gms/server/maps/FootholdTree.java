@@ -94,24 +94,31 @@ public class FootholdTree {
         }
     }
 
-    private List<Foothold> getRelevants(Point p) {
-        return getRelevants(p, new LinkedList<>());
+    private FootholdTree childAt(Point p) {
+        if (p.y <= center.y) {
+            return p.x <= center.x ? nw : ne;
+        }
+        return p.x <= center.x ? sw : se;
     }
 
-    private List<Foothold> getRelevants(Point p, List<Foothold> list) {
-        list.addAll(footholds);
-        if (nw != null) {
-            if (p.x <= center.x && p.y <= center.y) {
-                nw.getRelevants(p, list);
-            } else if (p.x > center.x && p.y <= center.y) {
-                ne.getRelevants(p, list);
-            } else if (p.x <= center.x && p.y > center.y) {
-                sw.getRelevants(p, list);
-            } else {
-                se.getRelevants(p, list);
+    // 客户端放置炮台、稻草人时上报平台高度减 1，机器人直接使用平台高度。不可吸附到更远的下一层。
+    int standingFootholdId(Point p) {
+        int onePixelBelow = 0;
+        for (FootholdTree node = this; node != null; node = node.childAt(p)) {
+            for (Foothold fh : node.footholds) {
+                if (p.x < fh.getX1() || p.x > fh.getX2() || fh.isWall()) {
+                    continue;
+                }
+                int dy = fh.calculateFooting(p.x) - p.y;
+                if (dy == 0) {
+                    return fh.getId();
+                }
+                if (dy == 1 && onePixelBelow == 0) {
+                    onePixelBelow = fh.getId();
+                }
             }
         }
-        return list;
+        return onePixelBelow;
     }
 
     private Foothold findWallR(Point p1, Point p2) {
@@ -157,11 +164,12 @@ public class FootholdTree {
     }
 
     public Foothold findBelow(Point p) {
-        List<Foothold> relevants = getRelevants(p);
         List<Foothold> xMatches = new LinkedList<>();
-        for (Foothold fh : relevants) {
-            if (fh.getX1() <= p.x && fh.getX2() >= p.x) {
-                xMatches.add(fh);
+        for (FootholdTree node = this; node != null; node = node.childAt(p)) {
+            for (Foothold fh : node.footholds) {
+                if (fh.getX1() <= p.x && fh.getX2() >= p.x) {
+                    xMatches.add(fh);
+                }
             }
         }
         Collections.sort(xMatches);
