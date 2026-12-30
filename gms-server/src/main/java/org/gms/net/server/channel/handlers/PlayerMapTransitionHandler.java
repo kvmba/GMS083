@@ -44,6 +44,8 @@ public final class PlayerMapTransitionHandler extends AbstractPacketHandler {
 
         Character chr = c.getPlayer();
         chr.setMapTransitionComplete();
+        // v83 sends this after creating the new field layers and skipping the loading time.
+        chr.getMap().startTrapsFor(chr);
 
         int beaconid = chr.getBuffSource(BuffStat.HOMING_BEACON);
         if (beaconid != -1) {

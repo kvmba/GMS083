@@ -148,7 +148,8 @@ public class MapleMap {
     private boolean statUpdateScheduled;
     private final List<Rectangle> areas = new ArrayList<>();
     private final List<Rope> ropes = new ArrayList<>();
-    private final List<MapTrap> traps;
+    private volatile List<MapTrap> traps;
+    private volatile long trapStartTime;
     private FootholdTree footholds = null;
     private float footholdSpeed = 1.0f;
     private boolean swim;
@@ -1425,15 +1426,17 @@ public class MapleMap {
     public boolean hasRealPlayers() {
         chrRLock.lock();
         try {
-            for (Character chr : networkPlayers.keySet()) {
-                if (chr.getClient() != null && !HostHooks.isArtificial(chr)) {
-                    return true;
-                }
-            }
-            return false;
+            return hasRealPlayersLocked();
         } finally {
             chrRLock.unlock();
         }
+    }
+
+    private boolean hasRealPlayersLocked() {
+        for (Character chr : networkPlayers.keySet()) {
+            if (chr.getClient() != null && !HostHooks.isArtificial(chr)) return true;
+        }
+        return false;
     }
 
     /** Returns a detached snapshot, excluding headless and disconnected characters. */
@@ -2754,8 +2757,9 @@ public class MapleMap {
             boolean added = characters.add(chr);
             if (!headless) {
                 networkPlayers.put(chr, new FieldRecipient(chr, this));
+                if (!artificial && !traps.isEmpty()) startTrapsLocked(chr);
             } else if (!added) {
-                networkPlayers.remove(chr);
+                removeNetworkPlayerLocked(chr);
             }
             chrSize = characters.size();
 
@@ -3358,7 +3362,13 @@ public class MapleMap {
 
     private void removeCharacterLocked(Character chr) {
         characters.remove(chr);
-        networkPlayers.remove(chr);
+        removeNetworkPlayerLocked(chr);
+    }
+
+    private void removeNetworkPlayerLocked(Character chr) {
+        if (networkPlayers.remove(chr) != null && trapStartTime != 0 && !hasRealPlayersLocked()) {
+            trapStartTime = 0;
+        }
     }
 
     private void updateBossSpawn(Monster monster) {
@@ -3618,6 +3628,27 @@ public class MapleMap {
 
     public List<MapTrap> getTraps() {
         return traps;
+    }
+
+    /** First client to finish loading this occupied instance, or zero while empty/loading. */
+    public long getTrapStartTime() {
+        return trapStartTime;
+    }
+
+    public void startTrapsFor(Character chr) {
+        if (traps.isEmpty() || trapStartTime != 0) return;
+        chrWLock.lock();
+        try {
+            if (networkPlayers.containsKey(chr) && !HostHooks.isArtificial(chr)) startTrapsLocked(chr);
+        } finally {
+            chrWLock.unlock();
+        }
+    }
+
+    private void startTrapsLocked(Character chr) {
+        if (trapStartTime == 0 && chr.getClient() != null && !chr.isChangingMaps()) {
+            trapStartTime = System.currentTimeMillis();
+        }
     }
 
     public float getFootholdSpeed() {
@@ -3882,6 +3913,7 @@ public class MapleMap {
         objectWLock.lock();
         try {
             environment.put(ms, type);
+            traps = MapTrap.changeState(traps, ms, type);
         } finally {
             objectWLock.unlock();
         }

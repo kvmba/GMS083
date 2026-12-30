@@ -334,7 +334,7 @@ class MapleMapNetworkPlayersTest {
 
     @Test
     void spawnPacketsAndLivePresenceFollowNetworkPlayersOnThisMap() {
-        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1);
+        MapleMap map = new MapleMap(100000000, 0, 1, 100000000, 1, List.of(mock(MapTrap.class)));
         MapleMap otherInstance = new MapleMap(100000000, 0, 1, 100000000, 1);
         map.setOnFirstUserEnter("");
         map.setOnUserEnter("");
@@ -369,14 +369,27 @@ class MapleMapNetworkPlayersTest {
             map.broadcastUpdateCharLookMessage(bot, bot);
             packets.verifyNoInteractions();
 
+            when(player.isChangingMaps()).thenReturn(true);
+            when(gm.isChangingMaps()).thenReturn(true);
             map.addPlayer(player);
             map.addPlayer(gm);
+            map.startTrapsFor(bot);
+            assertEquals(0, map.getTrapStartTime());
+            Client playerClient = player.getClient();
+            when(playerClient.getPlayer()).thenReturn(player);
+            when(player.getMap()).thenReturn(map);
+            when(player.isChangingMaps()).thenReturn(false);
+            new PlayerMapTransitionHandler().handlePacket(null, playerClient);
+            long startedAt = map.getTrapStartTime();
+            assertTrue(startedAt > 0);
+            when(gm.isChangingMaps()).thenReturn(false);
+            map.startTrapsFor(gm);
+            assertEquals(startedAt, map.getTrapStartTime());
             assertTrue(map.hasRealPlayers());
             assertEquals(List.of(player, gm), map.getRealPlayers());
             assertFalse(otherInstance.hasRealPlayers());
             packets.clearInvocations();
 
-            Client playerClient = player.getClient();
             Client gmClient = gm.getClient();
             Packet playerSpawn = mock(Packet.class);
             Packet gmSpawn = mock(Packet.class);
@@ -394,6 +407,7 @@ class MapleMapNetworkPlayersTest {
             verify(gmClient).sendPacket(gmSpawn);
 
             map.removePlayer(player);
+            assertEquals(startedAt, map.getTrapStartTime());
             assertEquals(List.of(gm), map.getRealPlayers());
             when(gm.getClient()).thenReturn(null);
             Packet message = mock(Packet.class);
@@ -402,12 +416,16 @@ class MapleMapNetworkPlayersTest {
             assertFalse(map.hasRealPlayers());
             assertTrue(map.getRealPlayers().isEmpty());
             assertEquals(List.of(bot, secondBot), map.getAllPlayers());
+            map.startTrapsFor(player);
+            assertEquals(0, map.getTrapStartTime());
 
             when(secondBot.getClient()).thenReturn(playerClient);
             map.addPlayer(secondBot);
+            assertTrue(map.getTrapStartTime() > 0);
             assertEquals(List.of(secondBot), map.getRealPlayers());
             when(secondBot.getClient()).thenReturn(headless);
             map.addPlayer(secondBot);
+            assertEquals(0, map.getTrapStartTime());
             assertFalse(map.hasRealPlayers());
             assertEquals(List.of(bot, secondBot), map.getAllPlayers());
         }
