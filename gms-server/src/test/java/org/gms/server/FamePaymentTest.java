@@ -4,6 +4,7 @@ import org.gms.client.Character;
 import org.gms.client.Client;
 import org.gms.client.processor.npc.DueyProcessor;
 import org.gms.config.GameConfig;
+import org.gms.dao.entity.FamelogDO;
 import org.gms.extension.event.CharacterFameEvent;
 import org.gms.extension.runtime.HostHooks;
 import org.gms.manager.ServerManager;
@@ -29,8 +30,10 @@ import java.awt.Point;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.util.List;
 
+import static java.util.concurrent.TimeUnit.DAYS;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -87,13 +90,75 @@ class FamePaymentTest {
             handler.handlePacket(packet, client);
             handler.handlePacket(packet, client);
             handler.handlePacket(packet, client);
-            when(player.getLastmonthfameids()).thenReturn(List.of(28_200));
+            when(player.isFameTargetOnCooldown(eq(recipient), anyLong())).thenReturn(true, false);
+            handler.handlePacket(packet, client);
+            when(player.getLastfametime()).thenReturn(System.currentTimeMillis());
             handler.handlePacket(packet, client);
             hooks.verify(() -> HostHooks.publish(success));
             hooks.verify(() -> HostHooks.publish(new CharacterFameEvent(player, recipient, -1)));
             hooks.verifyNoMoreInteractions();
             verify(recipient, times(2)).gainFame(1, player, 1);
         }
+    }
+
+    private Character giveFameAndVerifyLog(Character target, int loggedTargetId) throws Exception {
+        Character giver = new Character();
+        giver.setId(71);
+        giver.restoreFameHistory(List.of());
+        Connection connection = mock(Connection.class);
+        PreparedStatement insert = mock(PreparedStatement.class);
+        when(connection.prepareStatement(contains("INSERT INTO famelog"))).thenReturn(insert);
+        try (var database = mockStatic(DatabaseConnection.class)) {
+            database.when(DatabaseConnection::getConnection).thenReturn(connection);
+            giver.hasGivenFame(target);
+            verify(insert).setInt(1, 71);
+            verify(insert).setInt(2, loggedTargetId);
+            verify(insert).executeUpdate();
+        }
+        return giver;
+    }
+
+    @Test
+    void temporaryFameLimitSurvivesGiverRelogButDoesNotFollowAReusedId() throws Exception {
+        Character bot = new Character();
+        bot.setTemporaryId(28_200);
+        Character giver = giveFameAndVerifyLog(bot, 0);
+        long givenAt = giver.getLastfametime();
+        assertTrue(givenAt > 0);
+        assertTrue(giver.getLastmonthfameids().isEmpty());
+        Character relogged = new Character();
+        relogged.setId(71);
+        relogged.restoreFameHistory(List.of(
+                FamelogDO.builder().characteridTo(0).when(new Timestamp(givenAt)).build()));
+        assertEquals(givenAt, relogged.getLastfametime());
+        assertTrue(relogged.getLastmonthfameids().isEmpty());
+
+        long fiveDaysLater = givenAt + DAYS.toMillis(5);
+        assertTrue(relogged.isFameTargetOnCooldown(bot, fiveDaysLater));
+        assertFalse(relogged.isFameTargetOnCooldown(bot, givenAt + DAYS.toMillis(30)));
+        Character otherGiver = new Character();
+        otherGiver.setId(72);
+        assertFalse(otherGiver.isFameTargetOnCooldown(bot, fiveDaysLater));
+
+        Character replacement = new Character();
+        replacement.setTemporaryId(bot.getId());
+        assertFalse(relogged.isFameTargetOnCooldown(replacement, fiveDaysLater));
+        assertFalse(giver.isFameTargetOnCooldown(replacement, fiveDaysLater));
+    }
+
+    @Test
+    void persistentFameTargetsKeepTheirOwnIdsAlongsideTemporaryHistory() throws Exception {
+        Character giver = giveFameAndVerifyLog(recipient, recipient.getId());
+        long givenAt = giver.getLastfametime();
+        assertTrue(giver.isFameTargetOnCooldown(recipient, givenAt));
+        long later = givenAt + DAYS.toMillis(2);
+        giver.restoreFameHistory(List.of(
+                FamelogDO.builder().characteridTo(0).when(new Timestamp(later)).build(),
+                FamelogDO.builder().characteridTo(recipient.getId()).when(new Timestamp(givenAt)).build()));
+        Character reloaded = new Character();
+        reloaded.setId(recipient.getId());
+        assertEquals(later, giver.getLastfametime());
+        assertTrue(giver.isFameTargetOnCooldown(reloaded, later + DAYS.toMillis(2)));
     }
 
     @Test

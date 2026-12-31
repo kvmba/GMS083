@@ -512,16 +512,9 @@ public class CharacterService {
         savedlocationsDOList.forEach(savedlocationsDO -> chr.getSavedLocations()[SavedLocationType.valueOf(savedlocationsDO.getLocationtype()).ordinal()]
                 = new SavedLocation(savedlocationsDO.getMap(), savedlocationsDO.getPortal()));
 
-        List<FamelogDO> famelogDOList = famelogMapper.selectListByQuery(QueryWrapper.create()
-                .where(FAMELOG_D_O.CHARACTERID.eq(cid)).and(dateDiff(now(), FAMELOG_D_O.WHEN).lt(30)));
-        long lastFameTime = 0;
-        List<Integer> lastMonthFameIds = new ArrayList<>(31);
-        for (FamelogDO famelogDO : famelogDOList) {
-            lastFameTime = Math.max(lastFameTime, famelogDO.getWhen().getTime());
-            lastMonthFameIds.add(famelogDO.getCharacteridTo());
-        }
-        chr.setLastfametime(lastFameTime);
-        chr.setLastmonthfameids(lastMonthFameIds);
+        chr.restoreFameHistory(famelogMapper.selectListByQuery(QueryWrapper.create()
+                .where(FAMELOG_D_O.CHARACTERID.eq(cid))
+                .and(dateDiff(now(), FAMELOG_D_O.WHEN).lt(Character.FAME_TARGET_COOLDOWN_DAYS))));
 
         chr.getBuddylist().loadFromDb(cid);
         Storage accountStorage = world.getAccountStorage(charactersDO.getAccountid());

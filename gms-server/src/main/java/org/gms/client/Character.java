@@ -355,6 +355,9 @@ public class Character extends AbstractCharacterObject {
     @Setter
     @Getter
     private List<Integer> lastmonthfameids;
+    public static final int FAME_TARGET_COOLDOWN_DAYS = 30;
+    private static final int TEMPORARY_FAME_TARGET = 0;
+    private LinkedHashMap<Integer, Long> fameCooldownsByGiver;
     private final List<WeakReference<MapleMap>> lastVisitedMaps = new LinkedList<>();
     private WeakReference<MapleMap> ownedMap = new WeakReference<>(null);
     @Getter
@@ -5953,13 +5956,55 @@ public class Character extends AbstractCharacterObject {
         return script.equals(e);
     }
 
+    /** Template clones reuse their IDs. Keep their incoming fame limits on the instance. */
+    public void setTemporaryId(int id) {
+        this.id = id;
+        fameCooldownsByGiver = new LinkedHashMap<>();
+    }
+
+    public void restoreFameHistory(List<FamelogDO> history) {
+        lastfametime = 0;
+        lastmonthfameids = new ArrayList<>(history.size() + 1);
+        for (FamelogDO entry : history) {
+            lastfametime = Math.max(lastfametime, entry.getWhen().getTime());
+            if (entry.getCharacteridTo() != TEMPORARY_FAME_TARGET) {
+                lastmonthfameids.add(entry.getCharacteridTo());
+            }
+        }
+    }
+
+    public boolean isFameTargetOnCooldown(Character target, long now) {
+        var cooldowns = target.fameCooldownsByGiver;
+        if (cooldowns == null) {
+            return lastmonthfameids.contains(target.getId());
+        }
+        synchronized (cooldowns) {
+            return cooldowns.getOrDefault(getId(), 0L) > now;
+        }
+    }
+
     public void hasGivenFame(Character to) {
         lastfametime = System.currentTimeMillis();
-        lastmonthfameids.add(to.getId());
+        int targetId;
+        var cooldowns = to.fameCooldownsByGiver;
+        if (cooldowns == null) {
+            targetId = to.getId();
+            lastmonthfameids.add(targetId);
+        } else {
+            synchronized (cooldowns) {
+                // Every entry has the same lifetime. Evict from the oldest end on each grant.
+                while (!cooldowns.isEmpty() && cooldowns.firstEntry().getValue() <= lastfametime) {
+                    cooldowns.pollFirstEntry();
+                }
+                cooldowns.putLast(getId(), lastfametime + DAYS.toMillis(FAME_TARGET_COOLDOWN_DAYS));
+            }
+            // Persist the giver's daily limit without associating it with a reusable ID.
+            targetId = TEMPORARY_FAME_TARGET;
+        }
         try (Connection con = DatabaseConnection.getConnection();
              PreparedStatement ps = con.prepareStatement("INSERT INTO famelog (characterid, characterid_to) VALUES (?, ?)")) {
             ps.setInt(1, getId());
-            ps.setInt(2, to.getId());
+            ps.setInt(2, targetId);
             ps.executeUpdate();
         } catch (SQLException e) {
             e.printStackTrace();

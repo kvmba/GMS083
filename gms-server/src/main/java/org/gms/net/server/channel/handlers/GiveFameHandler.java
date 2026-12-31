@@ -33,6 +33,8 @@ import org.gms.util.I18nUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import static java.util.concurrent.TimeUnit.DAYS;
+
 public final class GiveFameHandler extends AbstractPacketHandler {
     private static final Logger log = LoggerFactory.getLogger(GiveFameHandler.class);
 
@@ -51,10 +53,11 @@ public final class GiveFameHandler extends AbstractPacketHandler {
             return;
         }
 
+        long now = System.currentTimeMillis();
         int status = 0;
-        if (player.getLastfametime() >= System.currentTimeMillis() - 86400000) {
+        if (player.getLastfametime() >= now - DAYS.toMillis(1)) {
             status = 3;
-        } else if (player.getLastmonthfameids().contains(target.getId())) {
+        } else if (player.isFameTargetOnCooldown(target, now)) {
             status = 4;
         }
 
